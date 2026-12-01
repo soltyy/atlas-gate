@@ -18,6 +18,7 @@ from uuid import uuid4
 import httpx
 from pydantic import BaseModel, Field, model_validator
 from .errors import GateError, GateFreshNodeError
+from .node_channel import ChannelClient
 from .create_trace import CreateWireTrace, ingress_id
 
 
@@ -123,7 +124,6 @@ class Nodes:
             if n.transport == 'connector':
                 if channel is None:
                     raise ValueError('connector требует дисковый канал Gate')
-                from .node_channel import ChannelClient
                 self.clients[n.node_id] = ChannelClient(channel, n.node_id)
                 continue
             token = (tokens or {}).get(n.token_env) or os.environ.get(n.token_env)
@@ -304,7 +304,7 @@ class Nodes:
         return boot
 
     async def request(self, node_id: str, method: str, path: str, *, content=b"", params=None,
-                      expected_boot=None, request_id=None, tool_result_turn=None):
+                      expected_boot=None, request_id=None, tool_result_turn=None, idle_file_digest=None):
         node = self.config.get(node_id)
         if node is None or not node.enabled or self.revoked(node_id):
             raise GateFreshNodeError('Router не подключён', node_id=node_id, method=method,
@@ -312,9 +312,10 @@ class Nodes:
         # The durable command journal is independent of SDK discovery. Connector
         # transports keep their own incoming-poll and capability verification.
         journal_path = path.split("/")
-        journal = (node.transport == "direct" and method == "GET" and len(journal_path) == 4
-                   and journal_path[:3] == ["", "v1", "commands"] and bool(journal_path[3]))
         client = self.clients[node_id]
+        direct_http = node.transport == "direct" and not isinstance(client, ChannelClient)
+        journal = (direct_http and method == "GET" and len(journal_path) == 4
+                   and journal_path[:3] == ["", "v1", "commands"] and bool(journal_path[3]))
         info = self.snapshots.get(node_id)
         if journal:
             boot = await self._transport_identity(client, node_id, expected_boot, legacy_probe=True)
@@ -353,6 +354,9 @@ class Nodes:
                                          reason="identity_unconfirmed", retryable=retryable) from failed
         headers = {"Content-Type": "application/json", "X-Atlas-Node": node_id,
                    "X-Atlas-Boot": expected_boot or info["bootId"]}
+        if idle_file_digest is not None:
+            headers['X-Atlas-Idle-File-Command'] = request_id
+            headers['X-Atlas-Idle-File-Body-SHA256'] = idle_file_digest
         if journal:
             headers["X-Atlas-Journal-Read"] = "1"
         question_probe = method == 'GET' and path.endswith('/sdk-tools') and dict(params or {}).get('questionAnswers') == '1'
@@ -377,9 +381,9 @@ class Nodes:
             headers["Idempotency-Key"] = request_id
         if tool_result_turn is not None:
             params = {"toolResultTurn": tool_result_turn}
-        trace = CreateWireTrace() if node.transport == "direct" and (method, path) == ("POST", "/v1/sessions") else None
+        trace = CreateWireTrace() if direct_http and (method, path) == ("POST", "/v1/sessions") else None
         try:
-            options = {"timeout": httpx.Timeout(connect=5, read=None, write=70, pool=5)} if path.endswith("/compact") and self.config[node_id].transport != 'connector' else {}
+            options = {"timeout": httpx.Timeout(connect=5, read=None, write=70, pool=5)} if path.endswith("/compact") and direct_http else {}
             if trace:
                 headers["X-Atlas-Trace-Id"] = trace.id
                 options["extensions"] = {"trace": trace.on_event}

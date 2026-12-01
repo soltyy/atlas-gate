@@ -688,7 +688,15 @@ async def test_absorbed_event_is_readable_when_original_http_receipt_remains_unk
     original = upstream.request
     async def unavailable(method, path, **kwargs):
         if path.startswith('/v1/commands/'):
-            return httpx.Response(200, json={'state': 'unknown'})
+            # Keep Router's authenticated journal response; only the underlying
+            # receipt is unknown. A bare HTTP 200 has no source identity.
+            journal = next(r.state.journal for r in routers if r.state.settings.ATLAS_NODE_ID == binding['node_id'])
+            read = journal.command
+            command = path.rsplit('/', 1)[1]
+            with monkeypatch.context() as lost_receipt:
+                lost_receipt.setattr(journal, 'command', lambda key:
+                    {'state': 'unknown', 'status': None, 'body': None} if key == command else read(key))
+                return await original(method, path, **kwargs)
         response = await original(method, path, **kwargs)
         if method == 'POST' and path.endswith('/steer'):
             raise httpx.ReadError('lost original HTTP receipt')

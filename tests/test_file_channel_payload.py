@@ -5,8 +5,33 @@ import stat
 
 import pytest
 from atlas_gate.gate.store import Store
-from atlas_gate.gate.node_channel import Channel
+from atlas_gate.gate.node_channel import Channel, ChannelClient, IDLE_FILE_WORK
 from atlas_gate.gate.errors import GateError
+
+
+async def test_guarded_upload_waits_for_a_connector_that_forwards_its_proof(tmp_path):
+    store = Store(str(tmp_path / 'gate.db'))
+    channel = Channel(store)
+    client = ChannelClient(channel, 'a')
+    headers = {'Idempotency-Key': 'a' * 64, 'X-Atlas-Idle-File-Command': 'a' * 64,
+               'X-Atlas-Idle-File-Body-SHA256': 'b' * 64, 'X-Atlas-Boot': 'original'}
+    task = asyncio.create_task(client.request('POST', '/v1/sessions/s/files', content=b'{}', headers=headers))
+    try:
+        await asyncio.sleep(0)
+        assert await channel.poll('a', wait=0, protocol=3) is None
+        assert not client.supports_idle_file_recovery()
+        work = await channel.poll('a', wait=0, protocol=IDLE_FILE_WORK)
+        assert client.supports_idle_file_recovery()
+        assert work['headers'] == headers
+        assert base64.b64decode(work['body']) == b'{}'
+        with pytest.raises(GateError, match='connector'):
+            channel.complete('a', work['id'], 200, b'{}', {'X-Atlas-Transport-Contract': '3'})
+        channel.complete('a', work['id'], 200, b'{}', {'X-Atlas-Transport-Contract': '4'})
+        assert (await task).status_code == 200
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        store.close()
 
 
 async def test_large_file_queue_metadata_stays_small_and_payload_survives_replay(tmp_path):

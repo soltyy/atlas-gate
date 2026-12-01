@@ -35,13 +35,15 @@ class Routing:
             store._db.executescript(DDL)
             columns = {r[1] for r in store._db.execute("PRAGMA table_info(router_bindings)")}
             for name in ("request_key", "fingerprint", "response", "sdk_tools", "reasoning_snapshot",
-                         "recovery_source", "creation_scope", "resume_sdk_id", "create_body_sha256"):
+                         "recovery_source", "creation_scope", "resume_sdk_id", "create_body_sha256", "idle_file_revoke"):
                 if name not in columns:
                     store._db.execute(f"ALTER TABLE router_bindings ADD COLUMN {name} TEXT")
             for name, kind in (("rejection_status", "INTEGER"), ("rejection_body", "BLOB")):
                 if name not in columns:
                     store._db.execute(f"ALTER TABLE router_bindings ADD COLUMN {name} {kind}")
             store._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS router_binding_request ON router_bindings(request_key)")
+            store._db.execute("""CREATE INDEX IF NOT EXISTS router_idle_file_pending ON router_bindings(id)
+                WHERE json_extract(idle_file_revoke,'$.required')=1 AND json_extract(idle_file_revoke,'$.settled') IS NULL""")
 
     @staticmethod
     def creation_response(binding):

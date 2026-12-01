@@ -22,6 +22,7 @@ from .attachments import node_attachments, validate_prompt, validate_tool_result
 from .reasoning import model_policy, validate_new_prompt
 from .operations import body_sha256, legacy_tools_not_sent, tool_result_not_sent
 from .receipts import file_upload_path
+from . import idle_files
 from .token_usage import accountable_terminal
 
 log = logging.getLogger("atlas_gate")
@@ -392,13 +393,15 @@ async def _control_receipt(state, op):
     return {**current, **(state.store._one('SELECT steer FROM router_operations WHERE id=?', (op['id'],)) or {})}
 
 
-def _pending_control(op):
+def _pending_control(op, *, idle_file=None):
     body = {"commandId": op["id"], "state": "pending",
                          "sessionId": op["session_id"],
                          "receiptState": op.get('receiptState', 'unconfirmed')}
     if op.get('steer'):
         from .steering import public
         body['steer'] = public(json.loads(op['steer']), op['session_id'])
+    if idle_file:
+        body['idleFileRecovery'] = idle_file
     return JSONResponse(body, status_code=202,
                         headers={"Retry-After": "1"})
 
@@ -488,9 +491,14 @@ async def _read_command_receipt(sid, command_id, request, device, *, request_key
         if current.get("receiptState") in ('unknown', 'expired', 'malformed'):
             raise GateError(503, "command_outcome_unknown", "результат команды не подтверждён; требуется сверка",
                             command_id=op["id"], receiptState=current['receiptState'])
-        return _pending_control(current)
+        idle = None
+        if current.get('idle_file_scope') and current.get('receiptState') == 'missing':
+            idle = await idle_files.grant(state, binding, current)
+        return _pending_control(current, idle_file=idle)
     import httpx
-    return _operation_response(httpx.Response(current["status"], content=current["response"].encode()), current)
+    return await _public_operation(state, binding, current,
+                                   httpx.Response(current["status"], content=current["response"].encode()),
+                                   lookup=request_key is not None)
 
 
 @router.get('/harness/agent/sessions/{sid}/commands')
@@ -613,6 +621,19 @@ def _tool_result_pending(op):
                      command_id=op["id"])
 
 
+async def _public_operation(state, binding, op, response, *, lookup=False):
+    if file_upload_path(op['method'], op['path']):
+        try:
+            doc = response.json()
+        except ValueError:
+            doc = None
+        if isinstance(doc, dict) and ('idleFileRecovery' in doc or lookup and op.get('idle_file_scope')):
+            import httpx
+            doc = await idle_files.project_ack(state, binding, op, doc, response.status_code, lookup=lookup)
+            response = httpx.Response(response.status_code, json=doc)
+    return _operation_response(response, op)
+
+
 async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_result_turn=None, file_upload=False):
     """Сверка ACK и повтор только с доказательством прежнего boot + durable dedup (#50/#60)."""
     import httpx
@@ -676,9 +697,18 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
                 if not source or source['status'] != 'ready':
                     raise _tool_result_pending(op)
             if file_upload and not fresh:
-                if not state.operations.file_dispatch_guard(op, binding):
+                mode = None
+                if op.get('idle_file_scope'):
+                    mode = await idle_files.authority(state, binding, op)
+                    if not mode:
+                        raise _tool_result_pending(op)
+                if not state.operations.file_dispatch_guard(op, binding, idle=mode == 'idle'):
                     raise _tool_result_pending(op)
                 op['file_preflight'] = None
+            if file_upload and op.get('idle_file_scope'):
+                if not idle_files.authorized(state.store, binding, op):
+                    raise _tool_result_pending(op)
+                extra['idle_file_digest'] = op['body_sha256']
             # A preflight failure on a retry of an already ambiguous dispatch says
             # nothing about the first attempt. Only an unbroken local refusal can be renewed.
             record_file_refusal = file_upload and (fresh or file_preflight)
@@ -742,17 +772,13 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None):
     if method == "POST" and suffix == "/compact":
         return await _compact_control(request, device, binding, raw, request_id)
     if method == "DELETE":
-        # Cleanup after an uncertain HTTP outcome must not cancel an active SDK command.
-        for pending in state.store._all("SELECT * FROM router_operations WHERE session_id=? AND path LIKE '%/compact' AND finished=0", (sid,)):
-            current = await _control_receipt(state, pending)
-            if current["state"] != "complete":
-                raise GateError(409, "compact_pending", "сжатие ещё выполняется; закрытие сессии требует явной отмены")
+        await _check_close(state, sid)
     op = None
     if method != "GET":
         op, fresh = state.operations.begin(device, binding, method, _path(binding, suffix), json.loads(raw) if raw else {}, request_id, nodes=state.nodes)
         response = await _deliver_operation(state, binding, op, fresh, raw, request.query_params,
                                             file_upload=method == 'POST' and suffix == '/files' and bool(request_id))
-        return _operation_response(response, op)
+        return await _public_operation(state, binding, op, response)
     context_order = time.time_ns()
     response = await state.nodes.request(binding["node_id"], method, _path(binding, suffix),
                                          content=raw, params=request.query_params,
@@ -1119,12 +1145,35 @@ async def agent_turn_receipt(sid: str, turn_id: str, request: Request, device: D
     return JSONResponse(terminal, headers={'Cache-Control': 'private, no-store'})
 
 
+async def _check_close(state, sid):
+    for pending in state.store._all("SELECT * FROM router_operations WHERE session_id=? AND path LIKE '%/compact' AND finished=0", (sid,)):
+        if (await _control_receipt(state, pending))['state'] != 'complete':
+            raise GateError(409, 'compact_pending', 'Сжатие ещё выполняется; закрытие сессии требует явной отмены')
+
+
 @router.delete("/harness/agent/sessions/{sid}")
 async def agent_delete(sid: str, request: Request, device: Device = Depends(require_device)):
     state = gate(request)
     binding = state.store._one("SELECT * FROM router_bindings WHERE id=? AND device_id=? AND org=? AND status IN ('ready','closed')", (sid, device.device_id, device.org))
     if not binding:
         raise GateError(404, "not_found", "сессия не найдена")
+    if idle_files.requires_withdrawal(state.store, binding):
+        _policy(state, device, binding, request, require_model=False, require_sdk=False)
+        await _check_close(state, sid)
+        raw = await request.body()
+        op, _ = state.operations.begin(device, binding, 'DELETE', _path(binding), json.loads(raw) if raw else {},
+                                       request.headers.get('idempotency-key'))
+        idle_files.revoke_locally(state.store, binding, op['id'])
+        async with state.operations.delivery_lock('idle-file:' + sid):
+            if not await idle_files.revoke_remote(state.store, state.nodes, binding):
+                raise GateError(503, 'command_outcome_unknown', 'Отзыв файловой сессии ожидает подтверждения Router')
+            state.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (sid,))
+            import httpx
+            response = httpx.Response(200, json={'ok': True})
+            state.operations.complete(op['id'], response)
+            return _operation_response(response, op)
+    # An upload still awaiting admission must see the withdrawal in its own transaction.
+    idle_files.revoke_locally(state.store, binding, required=False)
     if binding["status"] == "closed":
         return JSONResponse({"ok": True})
     response = await _delegate(request, device, sid, "DELETE", "")
@@ -1174,7 +1223,35 @@ async def agent_media_read(sid: str, artifact_id: str, request: Request, device:
 
 @router.post('/harness/agent/sessions/{sid}/files')
 async def agent_upload_files(sid: str, request: Request, device: Device = Depends(require_device)):
-    return await _delegate(request, device, sid, 'POST', '/files')
+    key = request.headers.get('idempotency-key')
+    if not key:
+        return await _delegate(request, device, sid, 'POST', '/files')
+    state = gate(request)
+    async with state.operations.delivery_lock('idle-file:' + sid):
+        binding = state.routing.get(sid, device, include_closed=True)
+        _policy(state, device, binding, request, require_model=False)
+        if request.query_params:
+            row = state.store._one('SELECT idle_file_scope FROM router_operations WHERE id=? AND session_id=?',
+                                   (state.operations.key(device, key), sid))
+            if row and row['idle_file_scope']:
+                raise GateError(409, 'idempotency_conflict', 'Параметры исходной файловой операции изменены')
+            return await _delegate(request, device, sid, 'POST', '/files')
+        raw = await request.body()
+        body = json.loads(raw) if raw else {}
+        existing = state.store._one('SELECT id FROM router_operations WHERE id=? AND session_id=?',
+                                    (state.operations.key(device, key), sid))
+        scope = None
+        if not existing:
+            if binding['status'] != 'ready' or binding['idle_file_revoke']:
+                raise GateError(404, 'not_found', 'Активная файловая сессия не найдена')
+            binding = await state.routing.recover_boot(binding)
+            scope = await idle_files.admission_scope(state, binding, body)
+        op, fresh = state.operations.begin(device, binding, 'POST', _path(binding, '/files'), body, key,
+                                          keyed_file=True, file_scope=scope)
+        if binding['status'] != 'ready' and op['state'] != 'complete' and not idle_files.authorized(state.store, binding, op):
+            raise _tool_result_pending(op)
+        response = await _deliver_operation(state, binding, op, fresh, raw, request.query_params, file_upload=True)
+        return await _public_operation(state, binding, op, response)
 
 
 def _adaptive_offer(binding):
