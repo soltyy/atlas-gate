@@ -701,8 +701,11 @@ class Recovery:
                 return False
             return isinstance(response, dict) and response.get("status") == "accepted" and response.get("callId") == operation["callId"]
 
-        siblings = db.execute("SELECT id,manifest FROM recovery_cases WHERE branch_id=? AND run_id=? AND session_id=? AND resolved=0",
-                              (case["branch_id"], case["run_id"], case["session_id"])).fetchall()
+        siblings = db.execute(
+            "SELECT c.id,c.manifest FROM recovery_cases c JOIN recovery_inventories i ON i.id=c.inventory_id"
+            " WHERE c.branch_id=? AND c.run_id=? AND c.session_id=? AND c.source_ref=? AND c.resolved=0"
+            " AND i.client_epoch=(SELECT client_epoch FROM recovery_inventories WHERE id=?)",
+            (case["branch_id"], case["run_id"], case["session_id"], case["source_ref"], case["inventory_id"])).fetchall()
         for sibling in siblings:
             if not self._uncovered_operations(json.loads(sibling["manifest"]), manifest, case["session_id"], accepted):
                 db.execute("UPDATE recovery_cases SET resolved=1 WHERE id=?", (sibling["id"],))
@@ -749,10 +752,11 @@ class Recovery:
             if page.status_code != 200:
                 return None
             data = page.json()
-            if not isinstance(data, dict) or data.get("turnId") != turn_id or type(data.get("nextAfter")) is not int or data["nextAfter"] <= cursor:
+            if (not isinstance(data, dict) or data.get("turnId") != turn_id or type(data.get("nextAfter")) is not int
+                    or data["nextAfter"] <= cursor or not isinstance(data.get("events"), list)):
                 _fail("recovery_protocol_error", "Router не подтвердил непрерывную страницу exact events", 503)
-            for event in data.get("events", []):
-                if event.get("seq") != cursor + 1:
+            for event in data["events"]:
+                if not isinstance(event, dict) or type(event.get("seq")) is not int or event["seq"] != cursor + 1:
                     _fail("recovery_event_gap", "В журнале Router обнаружен gap", 503)
                 cursor += 1
                 events.append(self._public_event(binding, event))
@@ -772,17 +776,16 @@ class Recovery:
             public["sessionId"] = binding["sdk_alias"]
         return public
 
-    async def _stopped_tool_delivery(self, device, binding, operation, journals):
-        call_id, turn_id = operation["callId"], operation["turnId"]
-        key = f"tool-result:{binding['id']}:{call_id}"
-        if operation["requestId"] != key or operation.get("localState") != "output_durable":
-            return None
+    async def _turn_journal(self, binding, turn_id, journals):
         if turn_id not in journals:
             try:
                 journals[turn_id] = await self._terminal(binding, turn_id, 0)
             except (GateError, ValueError):
                 journals[turn_id] = None
-        journal = journals[turn_id]
+        return journals[turn_id]
+
+    async def _interrupted_journal(self, binding, turn_id, journals):
+        journal = await self._turn_journal(binding, turn_id, journals)
         if not journal or journal["payloadUnavailable"]:
             return None
         terminal = journal["terminal"]
@@ -793,9 +796,9 @@ class Recovery:
                 or last.get("id") != turn_id or last.get("type") != "result"
                 or last.get("code") != "turn_interrupted"):
             return None
-        if not any(event.get("id") == turn_id and event.get("type") == "tool_call"
-                   and event.get("callId") == call_id for event in journal["events"]):
-            return None
+        return journal
+
+    def _no_tool_delivery(self, device, binding, key, call_id, *, closed_callback=False):
         # The terminal turn has closed its callbacks. Recheck admission after
         # reading Router: any possibly accepted delivery still needs its own ACK.
         oid = self.state.operations.key(device, key)
@@ -803,16 +806,147 @@ class Recovery:
                 "SELECT id,state,status,response FROM router_operations WHERE session_id=? AND path LIKE '%/tool_result'",
                 (binding["id"],)):
             if row["id"] == oid or row["state"] != "complete":
-                return None
+                return False
             try:
                 response = json.loads(row["response"])
             except (TypeError, ValueError):
-                return None
-            if not isinstance(response, dict) or (response.get("callId") == call_id and row["status"] < 400):
-                return None
+                return False
+            if not isinstance(response, dict) or type(row["status"]) is not int:
+                return False
+            other, status = response.get("callId"), response.get("status")
+            if other == call_id and row["status"] < 400:
+                return False
+            if closed_callback:
+                if self._not_sent(response):
+                    return False  # A relay's response alone cannot establish what reached Router.
+                known = ((row["status"] == 200 and status == "accepted") or
+                         (row["status"] == 409 and status in ("answered", "turn_not_waiting", "unknown_call")))
+                if not known or not isinstance(other, str) or not other.strip() or (other == call_id and status == "answered"):
+                    return False
+        return True
+
+    async def _stopped_tool_delivery(self, device, binding, operation, journals):
+        call_id, turn_id = operation["callId"], operation["turnId"]
+        key = f"tool-result:{binding['id']}:{call_id}"
+        if operation["requestId"] != key or operation.get("localState") != "output_durable":
+            return None
+        journal = await self._interrupted_journal(binding, turn_id, journals)
+        if (not journal or not any(event.get("id") == turn_id and event.get("type") == "tool_call"
+                                   and event.get("callId") == call_id for event in journal["events"])
+                or not self._no_tool_delivery(device, binding, key, call_id)):
+            return None
         return {"operation": operation, "status": 409, "response": {"error": {
             "code": "turn_interrupted", "deliveryState": "closed",
             "turnId": turn_id, "callId": call_id, "terminalSeq": journal["seq"]}}}
+
+    async def _closed_tool_callback(self, device, binding, manifest, operation, journals):
+        """A settled Stop names the callback it closed; it does not attest the local tool's effect."""
+        turn, call = operation.get("turnId"), operation.get("callId")
+        key = f"tool-result:{binding['id']}:{call}"
+        stop_key = operation.get("stopRequestId")
+        if (binding["status"] not in ("ready", "closed") or manifest.get("control", {}).get("cancelled") is not True
+                or manifest["permissions"].get("businessReplayAllowed") is not False
+                or operation.get("localState") != "effect_unknown" or not turn or not call
+                or operation["requestId"] != key or not isinstance(stop_key, str)
+                or not stop_key.strip() or len(stop_key) > 200 or not binding.get("boot_id")):
+            return None
+        prompts = [op for op in manifest["operations"] if op["kind"] == "prompt"]
+        if (len(prompts) != 1 or prompts[0].get("turnId") != turn
+                or manifest.get("observation", {}).get("turnId", turn) != turn):
+            return None
+        path = "/v1/sessions/" + quote(binding["local_id"], safe="")
+        prompt = self.store._one(
+            "SELECT id FROM router_operations WHERE id=? AND device_id=? AND session_id=? AND node_id=?"
+            " AND method='POST' AND path=? AND turn_id=? AND body_sha256=? AND state='complete' AND status BETWEEN 200 AND 299",
+            (self.state.operations.key(device, prompts[0]["requestId"]), device.device_id, binding["id"], binding["node_id"],
+             path + "/prompt", turn, prompts[0]["bodySha256"]))
+        if not prompt:
+            return None
+        stop_id = self.state.operations.key(device, stop_key)
+        stop = self.store._one(
+            "SELECT response FROM router_operations WHERE id=? AND device_id=? AND session_id=? AND node_id=? AND boot_id=?"
+            " AND method='POST' AND path=? AND body_sha256=? AND state='complete' AND status=200",
+            (stop_id, device.device_id, binding["id"], binding["node_id"], binding["boot_id"], path + "/interrupt", body_sha256({})))
+        if not stop:
+            return None
+        try:
+            reply = json.loads(stop["response"])
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(reply, dict) or reply.get("ok") is not True or reply.get("settled") is not True:
+            return None
+        closed = reply.get("closedCalls")
+        if (not isinstance(closed, list) or not all(isinstance(value, str) and value.strip() for value in closed)
+                or len(set(closed)) != len(closed) or call not in closed):
+            return None
+        journal = await self._interrupted_journal(binding, turn, journals)
+        if not journal:
+            return None
+        last = journal["events"][-1]
+        terminal = journal["terminal"]
+        if "seq" in terminal and (type(terminal["seq"]) is not int or terminal["seq"] != last["seq"]):
+            return None
+        if (last.get("ok") is not False or last.get("outcomeUnknown") is True or last.get("willRetry") is True
+                or last.get("kind") == "command_outcome_unknown"):
+            return None
+        event = self._callback_event(journal, operation)
+        if (event is None
+                or not await self._unique_closed_callback(binding, device, path, turn, call, journals)
+                or not self._no_tool_delivery(device, binding, key, call, closed_callback=True)):
+            return None
+        return {"operation": operation, "sessionId": binding["id"], "turnId": turn, "callId": call,
+                "deliveryState": "closed", "stopCommandId": stop_id, "toolCallSeq": event["seq"], "terminalSeq": journal["seq"],
+                "terminal": {**terminal, "seq": last["seq"]},
+                "stopReceipt": {"state": "complete", "status": 200, "body": reply}}
+
+    @staticmethod
+    def _callback_event(journal, operation):
+        calls = [event for event in journal["events"] if event.get("type") == "tool_call"
+                 and event.get("callId") == operation["callId"]]
+        if len(calls) != 1:
+            return None
+        event = calls[0]
+        if (event.get("id") != operation["turnId"] or not isinstance(event.get("name"), str)
+                or not event["name"] or not isinstance(event.get("input"), dict)):
+            return None
+        try:
+            digest = body_sha256({"name": event["name"], "arguments": event["input"]})
+        except (TypeError, ValueError):
+            return None
+        return event if digest == operation["bodySha256"] else None
+
+    async def _unique_closed_callback(self, binding, device, path, turn, call, journals):
+        # A legacy interrupt addresses a session. A callId reused by a different turn cannot identify its owner.
+        prompts = self.store._all(
+            "SELECT id,created,device_id,node_id,boot_id,method,path,turn_id,state,status,response,"
+            "body_sha256,admission_rejection FROM router_operations"
+            " WHERE session_id=? AND path LIKE '%/prompt'", (binding["id"],))
+        for prompt in prompts:
+            if (prompt["device_id"] != device.device_id or prompt["node_id"] != binding["node_id"]
+                    or prompt["method"] != "POST" or prompt["path"] != path + "/prompt"
+                    or prompt["state"] != "complete" or type(prompt["status"]) is not int):
+                return False
+            if prompt["status"] >= 400:
+                if self.state.operations._prompt_rejection(prompt, device, binding, prompt["body_sha256"]):
+                    continue
+                return False
+            other = prompt["turn_id"]
+            if not other or not 200 <= prompt["status"] < 300:
+                return False
+            if other == turn:
+                continue
+            journal = await self._turn_journal(binding, other, journals)
+            if (not journal or journal["payloadUnavailable"] or not journal["events"] or journal["terminal"].get("outcomeUnknown") is True
+                    or journal["terminal"].get("kind") == "command_outcome_unknown"):
+                return False
+            last = journal["events"][-1]
+            if last.get("id") != other or last.get("type") != journal["terminal"]["type"] or last.get("willRetry") is True:
+                return False
+            for event in journal["events"]:
+                if event.get("type") == "tool_call" and (event.get("id") != other or not isinstance(event.get("callId"), str)
+                                                         or not event["callId"].strip() or event["callId"] == call):
+                    return False
+        return True
 
     async def observe(self, device, request, case_id):
         case = self._case(case_id, device, request)
@@ -862,6 +996,10 @@ class Recovery:
                 payload = await self._accepted_external_tool_result(device, await runtime_binding(), operation, op, stopped_journals)
                 if payload is not None:
                     outcome["outcome"], action_kind = "accepted", "resolve_source_checkpoint"
+                elif not op and isinstance(allowed, list) and "apply_closed_callback" in allowed:
+                    payload = await self._closed_tool_callback(device, binding, manifest, operation, stopped_journals)
+                    if payload is not None:
+                        outcome["outcome"], action_kind = "delivery_closed", "apply_closed_callback"
             elif op and op["state"] == "complete" and not tool_result_not_sent(op):
                 try:
                     response = json.loads(op["response"])
@@ -935,7 +1073,7 @@ class Recovery:
 
     async def _accepted_external_tool_result(self, device, binding, operation, op, journals):
         """A tool input hash and a subsequently delivered output hash identify different bodies."""
-        call, turn = operation["callId"], operation["turnId"]
+        call, turn = operation.get("callId"), operation.get("turnId")
         key = f"tool-result:{binding['id']}:{call}"
         if (operation["requestId"] != key or not op or op["device_id"] != device.device_id
                 or op["session_id"] != binding["id"] or not op["path"].endswith("/tool_result")
@@ -956,6 +1094,12 @@ class Recovery:
                 or not any(event.get("id") == turn and event.get("type") == "tool_call"
                            and event.get("callId") == call for event in journal["events"])):
             return None
+        if operation.get("stopRequestId"):
+            path = "/v1/sessions/" + quote(binding["local_id"], safe="")
+            if (op["node_id"] != binding["node_id"] or op["method"] != "POST" or op["path"] != path + "/tool_result"
+                    or not self._callback_event(journal, operation)
+                    or not await self._unique_closed_callback(binding, device, path, turn, call, journals)):
+                return None
         return {"operation": operation, "sessionId": binding["id"], "turnId": turn,
                 "receipt": {"callId": call, "status": "accepted"}, "resultBodySha256": op["body_sha256"]}
 
@@ -1007,7 +1151,8 @@ class Recovery:
         allowed = manifest.get("permissions", {}).get("allowedRecovery", [])
         applied = {r["action_id"] for r in self.store._all("SELECT action_id FROM recovery_applied WHERE case_id=?", (case_id,))}
         prior_applied = self.store._all("SELECT a.evidence_hash,a.receipt,a.action_kind FROM recovery_applied a JOIN recovery_cases c ON c.id=a.case_id "
-                                        "WHERE c.branch_id=? AND c.run_id=? AND c.session_id=?", (case["branch_id"], case["run_id"], case["session_id"]))
+                                        "WHERE c.branch_id=? AND c.run_id=? AND c.session_id=? AND c.source_ref=?",
+                                        (case["branch_id"], case["run_id"], case["session_id"], case["source_ref"]))
         client_epoch = self.store._one("SELECT client_epoch FROM recovery_inventories WHERE id=?", (case["inventory_id"],))["client_epoch"]
         inherited = self._applied_facts(prior_applied, manifest, client_epoch)
         client_actions = [a for a in actions if a["executor"] == "harness"]
@@ -1163,8 +1308,8 @@ class Recovery:
             current = db.execute("SELECT * FROM recovery_cases WHERE id=?", (case_id,)).fetchone()
             required = json.loads(current["required_actions"])
             facts = self._applied_facts(db.execute("SELECT a.evidence_hash,a.receipt,a.action_kind FROM recovery_applied a JOIN recovery_cases c ON c.id=a.case_id "
-                                                  "WHERE c.branch_id=? AND c.run_id=? AND c.session_id=?",
-                                                  (case["branch_id"], case["run_id"], case["session_id"])).fetchall(), manifest, inventory["client_epoch"])
+                                                  "WHERE c.branch_id=? AND c.run_id=? AND c.session_id=? AND c.source_ref=?",
+                                                  (case["branch_id"], case["run_id"], case["session_id"], case["source_ref"])).fetchall(), manifest, inventory["client_epoch"])
             complete = bool(current["proof_ready"] and required) and all((action["kind"], action["evidenceSha256"]) in facts for action in required)
             complete = bool(current["resolved"]) or complete
             db.execute("UPDATE recovery_cases SET resolved=?,revision=revision+1 WHERE id=?", (int(complete), case_id))
