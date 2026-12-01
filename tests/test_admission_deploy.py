@@ -143,6 +143,28 @@ def test_refresh_updates_only_a_quiescent_selector(guard_module, monkeypatch, fa
 @pytest.mark.parametrize('starts_busy', [False, True])
 @pytest.mark.skipif(os.name=='nt',reason='Linux systemd/symlink deployment guard')
 def test_guard_failure_boundaries_and_rollback(tmp_path,monkeypatch,failure,standby,starts_busy,guard_module):
+    exercise_guard(tmp_path, monkeypatch, failure, standby, starts_busy, guard_module)
+
+
+@pytest.mark.parametrize("scenario", [
+    "clean", "active-turn", "active-subagent", "reserved-unit", "gate-request", "detached-api",
+    "missing-counter", "boolean-counter", "missing-router", "invalid-gate-counter",
+    "foreign-admission", "foreign-maintenance",
+    "work-during-qualification", "work-after-fence", "work-during-admission-ingress",
+    "work-during-maintenance-ingress", "boot-changed", "node-changed", "foreign-drain", "read-failed",
+])
+def test_idle_only_uses_a_naturally_free_window(tmp_path, monkeypatch, guard_module, scenario):
+    if os.name == "nt":
+        try:
+            (tmp_path / "symlink-probe").symlink_to(tmp_path / "target", target_is_directory=True)
+        except OSError as exc:
+            if exc.winerror == 1314:
+                pytest.skip("fixture requires local symlink permission")
+            raise
+    exercise_guard(tmp_path, monkeypatch, None, False, False, guard_module, idle_scenario=scenario)
+
+
+def exercise_guard(tmp_path, monkeypatch, failure, standby, starts_busy, guard_module, *, idle_scenario=None):
     m=guard_module
     root=tmp_path/'atlas';releases=root/'releases';releases.mkdir(parents=True)
     old=releases/'gate-old';old.mkdir();candidate=releases/'gate-new';candidate.mkdir()
@@ -250,7 +272,8 @@ def test_guard_failure_boundaries_and_rollback(tmp_path,monkeypatch,failure,stan
         # empty gateway before establishing that fence cannot quiesce overload.
         assert m.ADMISSION_FLAG.exists(), 'Gate I/O checked before admission fence'
         events.append(('gate-idle', m.FLAG.exists()))
-    monkeypatch.setattr(m,'assert_gate_idle',gate_idle)
+    if idle_scenario is None:
+        monkeypatch.setattr(m,'assert_gate_idle',gate_idle)
     monkeypatch.setattr(m,'gate_runtime',lambda:None)
     monkeypatch.setattr(m,'assert_contract_lifecycle',lambda:None)
     monkeypatch.setattr(m,'assert_steer_ingress',lambda:None)
@@ -277,6 +300,9 @@ def test_guard_failure_boundaries_and_rollback(tmp_path,monkeypatch,failure,stan
         settled=True  # existing SDK work finishes only behind the admission fence
     monkeypatch.setattr(m,'wait_idle',wait_idle)
     monkeypatch.setattr(m.httpx,'Client',Client)
+    if idle_scenario is not None:
+        exercise_idle_only(m, monkeypatch, idle_scenario, root, candidate, old, events, draining)
+        return
     recovered = standby and failure in ('drain_ack', 'direct_cut')
     kept_candidate = recovered or failure in (None, 'undrain_ack', 'undrain_unknown')
     if failure and not recovered:
@@ -310,6 +336,159 @@ def test_guard_failure_boundaries_and_rollback(tmp_path,monkeypatch,failure,stan
     if failure is None:
         assert [('ingress-drain',False),('wait-idle',False),('ingress-drain',True)] == [
             event for event in events if event[0] in ('ingress-drain','wait-idle')]
+
+
+def exercise_idle_only(m, monkeypatch, scenario, root, candidate, old, events, draining):
+    sys.argv.append("--idle-only")
+    if os.name == "nt":
+        # Windows cannot replace a directory symlink atomically. Only this fixture's
+        # link is replaced here. On Linux the guard uses its actual atomic rename.
+        def link_fixture(target):
+            fixture_link = root / "gate"
+            assert fixture_link.is_symlink() and fixture_link.resolve() in (old, candidate)
+            fixture_link.unlink()
+            fixture_link.symlink_to(target, target_is_directory=True)
+        monkeypatch.setattr(m, "link", link_fixture)
+    marked = set()
+    ingress = None
+    qualification_finished = False
+    observation_lost = False
+    original_states, original_node, original_run, original_marker = m.states, m.node, m.run, m.marker
+    initial = {"active-turn", "active-subagent", "reserved-unit", "gate-request", "detached-api",
+               "missing-counter", "boolean-counter", "missing-router", "invalid-gate-counter",
+               "foreign-admission", "foreign-maintenance"}
+    foreign_flag = {"foreign-admission": m.ADMISSION_FLAG, "foreign-maintenance": m.FLAG}.get(scenario)
+    if foreign_flag:
+        foreign_flag.write_text("external-owner")
+    for flag in (m.API_FLAG, m.STEER_FLAG):
+        flag.write_text("current-contract")
+
+    def observe():
+        nonlocal observation_lost
+        if scenario == "read-failed" and draining and not observation_lost:
+            observation_lost = True
+            raise httpx.ReadError("observation unavailable")
+        observed = original_states()
+        codex = observed["router"]
+        claude = observed["router-claude"]
+        if scenario == "active-turn":
+            codex["activeTurns"] = 1
+        if scenario == "active-subagent":
+            claude["activeSubagents"] = 1
+        if scenario == "reserved-unit":
+            claude["reservedUnits"] = 1
+        if scenario == "missing-counter":
+            del codex["activeSubagents"]
+        if scenario == "boolean-counter":
+            claude["activeTurns"] = False
+        if scenario == "missing-router":
+            del observed["router-claude"]
+        if qualification_finished:
+            if scenario == "work-during-qualification":
+                codex["activeTurns"] = 1
+            if scenario == "boot-changed":
+                codex["bootId"] = "new-process"
+            if scenario == "node-changed":
+                claude["nodeId"] = "other-node"
+        if m.ADMISSION_FLAG in marked:
+            if scenario == "work-after-fence":
+                claude["activeTurns"] = 1
+            if scenario == "foreign-drain":
+                claude["draining"] = True
+        if (scenario, ingress) in {("work-during-admission-ingress", "admission"),
+                                   ("work-during-maintenance-ingress", "maintenance")}:
+            codex["activeSubagents"] = 1
+        return observed
+
+    def control(kind, drain=None, **kw):
+        if drain is None:
+            return observe()[kind]
+        if scenario == "foreign-drain" and kind == "router-claude":
+            pytest.fail("guard issued a drain command to the externally drained node")
+        return original_node(kind, drain, **kw)
+
+    def run(argv, **kw):
+        nonlocal qualification_finished
+        result = original_run(argv, **kw)
+        if "atlas_gate.admission_check" in argv:
+            qualification_finished = True
+        return result
+
+    def marker(path, token):
+        original_marker(path, token)
+        marked.add(path)
+
+    def drain_ingress(check=None):
+        nonlocal ingress
+        assert check is not None, "both ingress retirements must keep observing Router and Gate"
+        ingress = "maintenance" if m.FLAG.exists() else "admission"
+        events.append(("ingress-drain", m.FLAG.exists()))
+        check()
+
+    def runtime():
+        return {"gateVersion": "0.4.16", "activeRequests": None if scenario == "invalid-gate-counter" else int(scenario == "gate-request"),
+                "activeApiAttempts": int(scenario == "detached-api")}
+
+    monkeypatch.setattr(m, "states", observe)
+    monkeypatch.setattr(m, "node", control)
+    monkeypatch.setattr(m, "run", run)
+    monkeypatch.setattr(m, "marker", marker)
+    monkeypatch.setattr(m, "drain_ingress", drain_ingress)
+    monkeypatch.setattr(m, "wait_idle", lambda *a, **k: pytest.fail("idle-only must release rather than wait"))
+    monkeypatch.setattr(m, "gate_runtime", runtime)
+    stop = ("systemctl", "stop", "atlas-gate")
+    if scenario == "clean":
+        m.main()
+        assert (root / "gate").resolve() == candidate
+        assert [e for e in events if e == stop or e[0] == "ingress-drain"] == [
+            ("ingress-drain", False), ("ingress-drain", True), stop]
+    else:
+        with pytest.raises((RuntimeError, httpx.HTTPError)):
+            m.main()
+        assert stop not in events
+        assert (root / "gate").resolve() == old
+        if scenario == "work-during-qualification":
+            assert not marked
+        if scenario in initial:
+            assert not marked and not qualification_finished
+            assert not any(e[0] in {"drain", "ingress-drain", "api-contract"} for e in events)
+            assert [f.read_text() for f in (m.API_FLAG, m.STEER_FLAG)] == ["current-contract"] * 2
+        if scenario == "work-during-maintenance-ingress":
+            assert m.FLAG in marked
+        if scenario == "work-during-admission-ingress":
+            assert m.ADMISSION_FLAG in marked and m.FLAG not in marked
+    assert not draining
+    for flag in (m.FLAG, m.ADMISSION_FLAG):
+        if flag == foreign_flag:
+            assert flag.read_text() == "external-owner"
+        else:
+            assert not flag.exists()
+
+
+def test_ingress_rechecks_while_an_old_worker_is_still_alive(guard_module, tmp_path, monkeypatch):
+    m = guard_module
+    proc = tmp_path / "proc"
+    worker = proc / "52"
+    master = proc / "51"
+    worker.mkdir(parents=True)
+    master.mkdir()
+    master_pid = tmp_path / "nginx.pid"
+    master_pid.write_text(master.name)
+    (master / "cmdline").write_bytes(b"nginx: master process")
+    (worker / "cmdline").write_bytes(b"nginx: worker process")
+    (worker / "stat").write_text("52 (nginx) S 51 " + "0 " * 18)
+    monkeypatch.setattr(m, "Path", {"/proc": proc, "/run/nginx.pid": master_pid}.__getitem__)
+    reloads = []
+    monkeypatch.setattr(m, "run", lambda args, **kw: reloads.append(args))
+    monkeypatch.setattr(m.time, "sleep", lambda delay: pytest.fail("slept despite admitted work"))
+
+    def busy():
+        if reloads:
+            raise RuntimeError("new work on old ingress")
+
+    with pytest.raises(RuntimeError, match="new work on old ingress"):
+        m.drain_ingress(busy)
+    assert reloads == [["nginx", "-s", "reload"]]
 
 
 @pytest.mark.parametrize('runtime', [None, {'gateVersion':'legacy'},

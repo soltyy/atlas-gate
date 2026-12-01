@@ -76,6 +76,35 @@ def assert_gate_idle():
             raise RuntimeError('Busy Gate I/O or detached API producer; no restart')
 
 
+class IdleWindowBusy(RuntimeError):
+    """A later invocation can try again with admission open."""
+
+
+def require_zero(component, state, fields):
+    if not isinstance(state, dict) or any(
+        type(state.get(key)) is not int or state[key] < 0 for key in fields
+    ):
+        raise RuntimeError(f'{component} did not confirm its activity counters')
+    for key in fields:
+        if state[key]:
+            raise IdleWindowBusy(f'{component}: {key}={state[key]}')
+
+
+def check_idle_window(observed, references, drained):
+    if observed.keys() != STANDBY_TARGETS.keys():
+        raise RuntimeError('Idle window requires both configured Routers')
+    for kind, target in STANDBY_TARGETS.items():
+        entry = observed[kind]
+        if (not isinstance(entry, dict) or entry.get('nodeId') != target.node_id
+                or not isinstance(entry.get('bootId'), str) or not entry['bootId'].strip()
+                or entry['bootId'] != references[kind]['bootId']
+                or type(entry.get('protocolVersion')) is not int or entry['protocolVersion'] != 1
+                or entry.get('ready') is not True or entry.get('draining') is not (kind in drained)):
+            raise RuntimeError(f'{kind} identity, readiness or drain ownership changed')
+        require_zero(kind, entry, ('activeTurns', 'activeSubagents', 'reservedUnits'))
+    require_zero('Gate', gate_runtime(), ('activeRequests', 'activeApiAttempts'))
+
+
 class ObsoleteContractGeneration(RuntimeError):
     pass
 
@@ -227,7 +256,7 @@ def refresh_api_contract(attempts=45):
     return {'status':'blocked','reason':'startup_health_unavailable','managedApiIngressAllowed':False,'steerIngressAllowed':False}
 
 
-def drain_ingress():
+def drain_ingress(check=None):
     """Graceful Nginx reload closes idle keep-alive but lets old requests finish."""
     master=Path('/run/nginx.pid').read_text().strip()
     if not master.isdigit() or b'nginx: master process' not in (Path('/proc')/master/'cmdline').read_bytes():
@@ -241,13 +270,22 @@ def drain_ingress():
                 workers[path.name]=fields[19]
         except (OSError,IndexError):pass
     if not workers:raise RuntimeError('Cannot prove Nginx ingress ownership')
+    if check:check()
     run(['nginx','-s','reload'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     while workers:
+        if check:check()
         for pid,started in list(workers.items()):
             try:
                 current=(Path('/proc')/pid/'stat').read_text().split(') ',1)[1].split()[19]
                 if current!=started:workers.pop(pid)
-            except (OSError,IndexError):workers.pop(pid)
+            except FileNotFoundError:workers.pop(pid)
+            except (OSError,IndexError):
+                if check:raise
+                workers.pop(pid)
+        if workers and check:
+            # A request being read by Nginx may not have reached Gate yet.
+            # Do not keep admission closed while a previous worker still owns ingress.
+            raise IdleWindowBusy('Previous Nginx ingress has not retired')
         if workers:time.sleep(1)  # no wall-clock abort of a healthy existing request
 
 
@@ -565,6 +603,8 @@ def main():
     p.add_argument('--wheel',type=Path);p.add_argument('--sha256')
     p.add_argument('--tests-proof',type=Path);p.add_argument('--refresh-api-contract',action='store_true')
     p.add_argument('--reset-runtime-contracts',action='store_true')
+    p.add_argument('--idle-only', action='store_true',
+                   help='attempt one naturally idle window; defer rather than wait behind admission')
     transport=p.add_mutually_exclusive_group()
     transport.add_argument('--router-standby',action='store_true')
     transport.add_argument('--refresh-standby-pins',action='store_true')
@@ -576,8 +616,8 @@ def main():
     if a.selector_bundle and not a.refresh_standby_pins:
         p.error('--selector-bundle requires --refresh-standby-pins')
     use_standby=a.router_standby or a.refresh_standby_pins
-    if use_standby and (a.reset_runtime_contracts or a.refresh_api_contract):
-        p.error('standby options require release activation')
+    if (use_standby or a.idle_only) and (a.reset_runtime_contracts or a.refresh_api_contract):
+        p.error('transport and idle-only options require release activation')
     if os.geteuid()!=0:raise PermissionError('deployment and startup refresh require root')
     activation=(a.candidate,a.wheel,a.sha256,a.tests_proof)
     if a.reset_runtime_contracts:
@@ -599,14 +639,20 @@ def main():
     run(['nginx','-t'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     with open(LOCK,'a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        clear_contracts()
+        if a.idle_only and (FLAG.exists() or ADMISSION_FLAG.exists()):
+            raise RuntimeError('Another activation already owns ingress')
+        if not a.idle_only:
+            clear_contracts()
         assert_contract_lifecycle()
-        assert_steer_ingress()
-        # Close any stale positive marker before busy/qualification checks can
-        # abort this rollout. A failed probe leaves managed requests fenced.
-        sync_api_contract()
-        sync_steer_contract()
+        if not a.idle_only:
+            # The default mode fences stale positive markers before qualification.
+            assert_steer_ingress()
+            sync_api_contract()
+            sync_steer_contract()
         before=states()
+        drained=[]
+        if a.idle_only:
+            check_idle_window(before, before, drained)
         bundle = qualify_selector_bundle(a.selector_bundle, tests.get('selectorBundleSha256'), before) if a.selector_bundle else None
         control=node
         read_states=states
@@ -638,6 +684,25 @@ def main():
                 if not all(entry['draining'] for entry in current.values()):
                     raise RuntimeError('Router drain changed before cutover')
                 return current
+        elif a.idle_only:
+            def control(kind, drain=None):
+                port = STANDBY_TARGETS[kind].direct
+                if drain is not None:
+                    node(kind, drain, port=port, expected=before[kind])
+                state = verified_state(kind, before[kind], port)
+                if drain is not None and state['draining'] is not drain:
+                    raise RuntimeError(f'{kind} did not confirm drain={drain}')
+                return state
+            def read_states():
+                return {kind: control(kind) for kind in before}
+        owned_flags = set()
+        token = str(uuid.uuid4())
+        def check_window():
+            for flag in (ADMISSION_FLAG, FLAG):
+                content = flag.read_text() if flag.exists() else None
+                if content != (token if flag in owned_flags else None):
+                    raise RuntimeError('Ingress ownership changed during the idle window')
+            check_idle_window(read_states(), before, drained)
         if any(not d['ready'] or d['draining'] for d in before.values()):
             raise RuntimeError('Unready Router or another drain owner; no activation')
         # Busy SDK work may finish behind phase-1 admission fencing. Checking
@@ -653,11 +718,19 @@ def main():
         oldversion=runtime['gateVersion'] if runtime is not None else health()['version']
         version=qualification['version']
         assert tuple(map(int,version.split('.')))>tuple(map(int,oldversion.split('.'))),'Never downgrade/reinstall'
-        backup=BACKUPS/('gate81-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime()));backup.mkdir(mode=0o700)
-        (backup/'qualification.json').write_text(json.dumps(qualification,indent=2));(backup/'qualification.json').chmod(0o600)
-        token=str(uuid.uuid4());assert not FLAG.exists()
+        backup=BACKUPS/('gate81-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime()))
+        def save_qualification():
+            backup.mkdir(mode=0o700)
+            (backup/'qualification.json').write_text(json.dumps(qualification,indent=2))
+            (backup/'qualification.json').chmod(0o600)
+        if not a.idle_only:
+            save_qualification()
+        assert not FLAG.exists()
+        if a.idle_only:
+            check_window()
         marker(ADMISSION_FLAG,token)
-        drained=[];stopped=False;service_ready=True
+        owned_flags.add(ADMISSION_FLAG)
+        stopped=False;service_ready=True
         nodes_changed=False
         previous_selector = None
         try:
@@ -667,20 +740,41 @@ def main():
                 response=c.post('https://gate.atlcon.ru/harness/agent/sessions',json={})
                 assert response.status_code==503 and response.json()['error']['code']=='gate_maintenance'
             for k in before:
+                if a.idle_only:
+                    check_window()
                 drained.append(k)  # persist/control intent before potentially lost ACK
                 control(k,True)
-            drain_ingress()
-            if use_standby:wait_idle(drained_states)
-            else:wait_idle()
+            if a.idle_only:
+                drain_ingress(check_window)
+                check_window()
+            else:
+                drain_ingress()
+                if use_standby:wait_idle(drained_states)
+                else:wait_idle()
             # Phase 2 cuts ingress only after producers have settled. Retiring
             # workers also finish any read/context request admitted during phase1.
             marker(FLAG,token)
+            owned_flags.add(FLAG)
             with httpx.Client(trust_env=False,timeout=20) as c:
                 response=c.get('https://gate.atlcon.ru/harness/health')
                 assert response.status_code==503 and response.json()['error']['code']=='gate_maintenance'
                 assert response.headers.get('Retry-After') and 'X-Atlas-Command-State' not in response.headers
-            drain_ingress()
-            assert_idle(drained_states() if use_standby else states());assert_gate_idle()
+            if a.idle_only:
+                drain_ingress(check_window)
+                check_window()
+                # The negative steering probe requires absent capability markers.
+                # Run it only in the proven window, with both fences established.
+                clear_contracts()
+                try:
+                    assert_steer_ingress()
+                finally:
+                    try:sync_api_contract(oldversion)
+                    finally:sync_steer_contract(oldversion)
+                save_qualification()
+                check_window()
+            else:
+                drain_ingress()
+                assert_idle(drained_states() if use_standby else states());assert_gate_idle()
             stopped=True;service_ready=False
             clear_contracts()
             run(['systemctl','stop','atlas-gate'])
@@ -746,9 +840,11 @@ def main():
                 def release_ingress():
                     for flag in (FLAG,ADMISSION_FLAG):
                         if flag.exists():
-                            assert flag.read_text()==token,'Maintenance ownership changed; do not clear another rollout'
+                            owner = flag.read_text()
+                            if a.idle_only and owner!=token:continue
+                            assert owner==token,'Maintenance ownership changed; do not clear another rollout'
                             flag.unlink()
-                if use_standby:
+                if use_standby or a.idle_only:
                     # Once Gate is ready, a failed standby undrain is reported
                     # per node. Our global ingress fence must not block healthy peers.
                     try:restore_drains(drained, control)
@@ -777,4 +873,9 @@ def main():
         print(json.dumps(proof),flush=True)
 
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    try:
+        main()
+    except IdleWindowBusy as deferred:
+        print(json.dumps({'status': 'deferred', 'reason': str(deferred)}), flush=True)
+        raise SystemExit(os.EX_TEMPFAIL)
