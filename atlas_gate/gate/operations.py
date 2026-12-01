@@ -63,6 +63,8 @@ class Operations:
             store._exec('ALTER TABLE router_operations ADD COLUMN steer TEXT')
         if 'admission_rejection' not in columns:
             store._exec('ALTER TABLE router_operations ADD COLUMN admission_rejection TEXT')
+        if 'file_preflight' not in columns:
+            store._exec('ALTER TABLE router_operations ADD COLUMN file_preflight TEXT')
         store._exec("""CREATE INDEX IF NOT EXISTS router_steer_identity ON router_operations(
             device_id,session_id,json_extract(steer,'$.clientMessageId')) WHERE steer IS NOT NULL""")
         store._exec("""CREATE INDEX IF NOT EXISTS router_steer_owner_identity ON router_operations(
@@ -394,7 +396,7 @@ class Operations:
                         if steer_receipt is not None and reported.get('state') == 'unknown' and saved['state'] == 'unknown':
                             saved['_lookupUnknown'] = True
                     db.execute('UPDATE router_operations SET steer=? WHERE id=?', (json.dumps(saved), rid))
-                db.execute("UPDATE router_operations SET state='complete',status=?,response=?,finished=CASE WHEN path LIKE '%/compact' THEN 1 ELSE finished END WHERE id=?", (response.status_code, response.text, rid))
+                db.execute("UPDATE router_operations SET state='complete',status=?,response=?,file_preflight=NULL,finished=CASE WHEN path LIKE '%/compact' THEN 1 ELSE finished END WHERE id=?", (response.status_code, response.text, rid))
                 if old and old["state"] != "complete" and old["quota_day"] and response.status_code >= 400:
                     user = db.execute("SELECT user_id FROM devices WHERE device_id=?", (old["device_id"],)).fetchone()
                     if user:
@@ -406,6 +408,36 @@ class Operations:
 
     def unknown(self, rid):
         self.store._exec("UPDATE router_operations SET state='unknown' WHERE id=? AND state!='complete'", (rid,))
+
+    def file_dispatch_guard(self, op, binding, *, refusal=None, response=None):
+        """Record a local preflight refusal, or consume its evidence before an upload retry."""
+        local_id = binding['local_id']
+        if (not local_id or op['method'] != 'POST' or not op['body_sha256'] or not op['boot_id']
+                or op['path'] != '/v1/sessions/' + quote(local_id, safe='') + '/files'
+                or (op['session_id'], op['device_id'], op['node_id'], op['boot_id']) !=
+                   (binding['id'], binding['device_id'], binding['node_id'], binding['boot_id'])):
+            return False
+        if refusal is not None and (not isinstance(refusal, GateFreshNodeError) or type(refusal.retryable) is not bool
+                or response is None or response.status_code != 503
+                or (refusal.node_id, refusal.method, refusal.path) != (op['node_id'], op['method'], op['path'])):
+            return False
+        evidence = json.dumps({'source': 'gate_file_preflight_v1', 'dispatchStarted': False,
+            'commandId': op['id'], 'deviceId': op['device_id'], 'org': binding['org'],
+            'sessionId': op['session_id'], 'localId': local_id, 'nodeId': op['node_id'], 'bootId': op['boot_id'],
+            'method': op['method'], 'path': op['path'], 'bodySha256': op['body_sha256']}, sort_keys=True)
+        previous = op['file_preflight']
+        if previous is not None and previous != evidence:
+            return False
+        # A concurrent receipt takes precedence. Clear evidence *before* I/O so a crash
+        # or lost reply cannot leave a durable assertion that this upload never started.
+        terminal = refusal is not None and not refusal.retryable
+        return bool(self.store._exec("""UPDATE router_operations SET state=?,status=?,response=?,file_preflight=?
+            WHERE id=? AND state IN ('prepared','unknown') AND status IS NULL AND response IS NULL
+            AND file_preflight IS ? AND EXISTS (SELECT 1 FROM router_bindings
+            WHERE id=? AND device_id=? AND org=? AND local_id=? AND node_id=? AND boot_id=? AND status='ready')""",
+            ('complete' if terminal else 'unknown', 503 if terminal else None, response.text if terminal else None,
+             evidence if refusal is not None and refusal.retryable else None, op['id'], previous, binding['id'],
+             binding['device_id'], binding['org'], local_id, binding['node_id'], binding['boot_id'])))
 
     def observe_steer(self, rid, receipt):
         with self.store._lock:
@@ -439,11 +471,11 @@ class Operations:
                 response = await nodes.request(row["node_id"], "GET", "/v1/commands/" + row["id"])
                 if response.status_code != 200:
                     continue
-                from .receipts import completed_response
+                from .receipts import completed_response, file_upload_path
                 saved = response.json()
                 if row.get('steer') and isinstance(saved, dict) and saved.get('steer') is not None:
                     self.observe_steer(row['id'], saved['steer'])
-                confirmed = completed_response(saved, row['id'])
+                confirmed = completed_response(saved, row['id'], require_id=file_upload_path(row['method'], row['path']))
                 if confirmed is not None:
                     self.complete(row['id'], confirmed, steer_receipt=saved.get('steer'))
             except (GateError, ValueError, KeyError, TypeError):

@@ -231,7 +231,8 @@ async def test_lost_ack_recovered_from_restarted_router_journal_without_redelive
         assert replacement.state.registry.list() == [], 'reading a receipt must not reconstruct/start an SDK session'
 
 
-async def test_files_originals_lost_ack_deduplicates_without_resending_bytes(network, monkeypatch):
+@pytest.mark.parametrize("preflight_refusal", [False, True])
+async def test_files_originals_lost_ack_deduplicates_without_resending_bytes(network, monkeypatch, preflight_refusal):
     import base64
     from atlas_gate.sdk_tools import SdkTools
     client, app, routers, *_ = network
@@ -253,7 +254,10 @@ async def test_files_originals_lost_ack_deduplicates_without_resending_bytes(net
     upstream = state.nodes.clients[binding['node_id']]
     original = upstream.request
     sends = []
+    offline = preflight_refusal
     async def lost(method, uri, **kw):
+        if offline and (method, uri) == ('GET', '/v1/node'):
+            raise httpx.ConnectError('test discovery offline')
         response = await original(method, uri, **kw)
         if method == 'POST' and uri.endswith('/files'):
             sends.append(uri)
@@ -261,6 +265,15 @@ async def test_files_originals_lost_ack_deduplicates_without_resending_bytes(net
         return response
     monkeypatch.setattr(upstream,'request',lost)
     body = {'id':'original','attachments':[{'kind':'file','filename':'note.txt','mediaType':'text/plain','data':base64.b64encode(b'KEEP-729').decode()}]}
+    if preflight_refusal:
+        state.nodes.snapshots.pop(binding['node_id'], None)
+        refused = await client.post(path+'/files',json=body,headers={'Idempotency-Key':'original'})
+        assert refused.status_code == 503 and refused.json()['error']['code'] == 'command_outcome_unknown'
+        assert sends == []
+        offline = False
+        state.nodes._probe_failures.pop(binding['node_id'], None)
+        restored = await state.nodes.probe(binding['node_id'])
+        assert restored and restored['bootId'] == binding['boot_id']
     first = await client.post(path+'/files',json=body,headers={'Idempotency-Key':'original'})
     assert first.status_code == 200, first.text
     repeat = await client.post(path+'/files',json=body,headers={'Idempotency-Key':'original'})

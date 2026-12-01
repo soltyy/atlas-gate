@@ -33,6 +33,18 @@ def _http_cause(failed: httpx.HTTPError) -> str:
     return name if getattr(httpx, name, None) is type(failed) else "HTTPError"
 
 
+def _transient_file_probe(error):
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in (502, 503, 504)
+    if not isinstance(error, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)):
+        return False
+    while error is not None:
+        if isinstance(error, ssl.SSLError):
+            return False
+        error = error.__cause__ or error.__context__
+    return True
+
+
 @dataclass(frozen=True)
 class ProbeFailure:
     reason: str
@@ -332,8 +344,13 @@ class Nodes:
                 # A control probe cannot attest the separately configured file transport.
                 await self._transport_identity(client, node_id, expected_boot)
             except GateError as failed:
+                # Only a transient failure of the file identity GET precedes a recoverable
+                # original upload. A foreign identity, malformed reply or revocation fails closed.
+                retryable = (path.endswith('/files') and self.config.get(node_id) is node
+                             and node.enabled and not self.revoked(node_id)
+                             and _transient_file_probe(failed.__cause__))
                 raise GateFreshNodeError(failed.message, node_id=node_id, method=method, path=path,
-                                         reason="identity_unconfirmed") from failed
+                                         reason="identity_unconfirmed", retryable=retryable) from failed
         headers = {"Content-Type": "application/json", "X-Atlas-Node": node_id,
                    "X-Atlas-Boot": expected_boot or info["bootId"]}
         if journal:
@@ -423,12 +440,12 @@ class Nodes:
                 and '/files/adaptive/' not in path and not path.endswith('/question-answer')):
             # 5xx может принадлежать relay, а команда уже принята Router.
             # Только его дисковая квитанция подтверждает итог, включая настоящий 5xx.
-            from .receipts import completed_response
+            from .receipts import completed_response, file_upload_path
             confirmed = None
             try:
                 receipt = await self.request(node_id, 'GET', '/v1/commands/' + quote(request_id, safe=''))
                 if receipt.status_code == 200:
-                    confirmed = completed_response(receipt.json(), request_id)
+                    confirmed = completed_response(receipt.json(), request_id, require_id=file_upload_path(method, path))
             except (GateError, ValueError, TypeError):
                 pass
             if confirmed is None:
