@@ -304,7 +304,7 @@ class Nodes:
         return boot
 
     async def request(self, node_id: str, method: str, path: str, *, content=b"", params=None,
-                      expected_boot=None, request_id=None, tool_result_turn=None):
+                      expected_boot=None, request_id=None, tool_result_turn=None, idle_file_digest=None):
         node = self.config.get(node_id)
         if node is None or not node.enabled or self.revoked(node_id):
             raise GateFreshNodeError('Router не подключён', node_id=node_id, method=method,
@@ -353,6 +353,9 @@ class Nodes:
                                          reason="identity_unconfirmed", retryable=retryable) from failed
         headers = {"Content-Type": "application/json", "X-Atlas-Node": node_id,
                    "X-Atlas-Boot": expected_boot or info["bootId"]}
+        if idle_file_digest is not None:
+            headers['X-Atlas-Idle-File-Command'] = request_id
+            headers['X-Atlas-Idle-File-Body-SHA256'] = idle_file_digest
         if journal:
             headers["X-Atlas-Journal-Read"] = "1"
         question_probe = method == 'GET' and path.endswith('/sdk-tools') and dict(params or {}).get('questionAnswers') == '1'

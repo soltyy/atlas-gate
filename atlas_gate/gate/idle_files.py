@@ -1,0 +1,202 @@
+"""Narrow, boot-pinned authority for an existing ordinary file command."""
+import hashlib
+import json
+import re
+import time
+from urllib.parse import quote
+
+from .errors import GateError
+
+
+_OWNER = ('id', 'org', 'device_id', 'local_id', 'node_id', 'boot_id', 'sdk_id', 'sdk_alias', 'route', 'model')
+
+
+def _session_path(binding):
+    return '/v1/sessions/' + quote(binding['local_id'], safe='')
+
+
+def _proof(binding):
+    return {'version': 1, 'sessionId': binding['local_id'], 'sdkSessionId': binding['sdk_id'],
+            'nodeId': binding['node_id'], 'bootId': binding['boot_id']}
+
+
+def _valid_proof(proof, binding):
+    return isinstance(proof, dict) and type(proof.get('version')) is int and proof == _proof(binding)
+
+
+async def _metadata(nodes, binding):
+    response = await nodes.request(binding['node_id'], 'GET', _session_path(binding) + '/reconcile',
+                                   expected_boot=binding['boot_id'])
+    if response.status_code == 200:
+        doc = response.json()
+        if (isinstance(doc, dict) and doc.get('id') == binding['local_id'] and
+                doc.get('nodeId') == binding['node_id'] and doc.get('bootId') == binding['boot_id'] and
+                doc.get('sdkSessionId') == binding['sdk_id']):
+            return doc
+    return {}
+
+
+async def admission_scope(state, binding, body):
+    # Capture authority only while BOTH Gate and the authenticated source are open.
+    # Original unscoped operations are never promoted to idle-file operations.
+    if not all(binding.get(k) for k in _OWNER) or binding['status'] != 'ready' or not isinstance(body, dict):
+        return None
+    from .node_channel import ChannelClient
+    channel = state.nodes.clients.get(binding['node_id'])
+    if isinstance(channel, ChannelClient) and not channel.supports_idle_file_recovery():
+        return None
+    if not _files_permitted(state, binding):
+        return None
+    try:
+        doc = await _metadata(state.nodes, binding)
+    except (GateError, ValueError):
+        return None
+    if doc.get('closed') is True:
+        raise GateError(404, 'not_found', 'Исходная сессия закрыта для новых файлов')
+    if doc.get('closed') is not False or not isinstance(body.get('attachments'), list):
+        return None
+    return {**{k: binding[k] for k in _OWNER}, 'requestId': body.get('id'), 'count': len(body['attachments'])}
+
+
+def authorized(store, binding, op):
+    raw = op.get('idle_file_scope')
+    if not raw:
+        return False
+    scope = json.loads(raw)
+    current = store._one("""SELECT b.*,d.revoked_at FROM router_bindings b JOIN devices d USING(device_id)
+                            WHERE b.id=? AND d.org=b.org""", (op['session_id'],))
+    return bool(current and current['status'] in ('ready', 'closed') and current['idle_file_revoke'] is None
+                and current['revoked_at'] is None and op['method'] == 'POST' and op['path'] == _session_path(binding) + '/files'
+                and (op['device_id'], op['session_id'], op['node_id'], op['boot_id']) ==
+                    (binding['device_id'], binding['id'], binding['node_id'], binding['boot_id'])
+                and all(scope.get(k) and scope[k] == current[k] == binding[k] for k in _OWNER))
+
+
+def _files_permitted(state, binding):
+    profile = state.orgs.get(binding['org'])
+    accepted = json.loads(binding.get('response') or '{}').get('sdkTools') or {}
+    return bool(profile and profile.sdk_tools.files and accepted.get('files') is True)
+
+
+async def authority(state, binding, op):
+    if not authorized(state.store, binding, op) or not _files_permitted(state, binding) or state.nodes.revoked(binding['node_id']):
+        return None
+    try:
+        doc = await _metadata(state.nodes, binding)
+    except (GateError, ValueError):
+        return None
+    if authorized(state.store, binding, op) and _files_permitted(state, binding) and not state.nodes.revoked(binding['node_id']):
+        if doc.get('closed') is False and binding['status'] == 'ready':
+            return 'open'
+        if doc.get('closed') is True and _valid_proof(doc.get('idleFileRecovery'), binding):
+            return 'idle'
+    return None
+
+
+async def grant(state, binding, op):
+    if await authority(state, binding, op) == 'idle':
+        return {'version': 1, 'sessionId': binding['id'], 'sdkSessionId': binding['sdk_alias']}
+    return None
+
+
+async def project_ack(state, binding, op, doc, status):
+    # Always strip the Router-private proof, including for old/foreign/malformed receipts.
+    if not isinstance(doc, dict) or 'idleFileRecovery' not in doc:
+        return doc
+    result = dict(doc)
+    proof = result.pop('idleFileRecovery')
+    scope = json.loads(op.get('idle_file_scope') or '{}')
+    files = doc.get('files')
+    if (200 <= status < 300 and _valid_proof(proof, binding) and doc.get('requestId') == scope.get('requestId')
+            and isinstance(files, list) and len(files) == scope.get('count') and
+            all(isinstance(f, dict) and isinstance(f.get('id'), str) and f.get('sha256') == f['id']
+                and re.fullmatch('[0-9a-f]{64}', f['id']) and type(f.get('sizeBytes')) is int
+                and f['sizeBytes'] >= 0 for f in files)):
+        public = await grant(state, binding, op)
+        if public:
+            result['idleFileRecovery'] = public
+    return result
+
+
+def has_scoped_operation(store, sid):
+    return bool(store._one('SELECT id FROM router_operations WHERE session_id=? AND idle_file_scope IS NOT NULL LIMIT 1', (sid,)))
+
+
+def requires_withdrawal(store, binding):
+    accepted = json.loads(binding.get('response') or '{}').get('sdkTools') or {}
+    return bool(binding.get('sdk_id') and accepted.get('files') is True or has_scoped_operation(store, binding['id']))
+
+
+def _tombstone(binding, command_id=None, *, required=True):
+    target = {key: binding[key] for key in ('local_id', 'node_id', 'boot_id')}
+    target['command'] = command_id or hashlib.sha256(('idle-file-revoke:' + binding['id']).encode()).hexdigest()
+    target['required'] = required
+    return json.dumps(target)
+
+
+_REVOKE = 'UPDATE router_bindings SET idle_file_revoke=? WHERE id=? AND idle_file_revoke IS NULL'
+
+
+def revoke_locally(store, binding, command_id=None, *, required=True):
+    store._exec(_REVOKE, (_tombstone(binding, command_id, required=required), binding['id']))
+
+
+def revoke_device(store, device_id):
+    # Do not lose the remote revokes if Gate stops between revoking a device
+    # and contacting the first owner. The outbox survives an idle-closed SID.
+    with store._lock:
+        db = store._db
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            db.execute('UPDATE devices SET revoked_at=? WHERE device_id=? AND revoked_at IS NULL', (time.time(), device_id))
+            bindings = [dict(b) for b in db.execute("""SELECT b.*, EXISTS (
+                SELECT 1 FROM router_operations o WHERE o.session_id=b.id AND o.idle_file_scope IS NOT NULL) scoped
+                FROM router_bindings b WHERE b.device_id=? AND b.status IN ('ready','closed','closing')""", (device_id,))]
+            for binding in bindings:
+                accepted = json.loads(binding.get('response') or '{}').get('sdkTools') or {}
+                if binding['scoped'] or (binding['sdk_id'] and accepted.get('files') is True):
+                    db.execute(_REVOKE, (_tombstone(binding), binding['id']))
+            db.execute('COMMIT')
+        except BaseException:
+            db.execute('ROLLBACK')
+            raise
+    return bindings
+
+
+async def reconcile_revocations(state):
+    pending = state.store._all("""SELECT * FROM router_bindings
+        WHERE json_extract(idle_file_revoke,'$.required')=1 AND json_extract(idle_file_revoke,'$.settled') IS NULL
+          AND NOT EXISTS (SELECT 1 FROM router_operations o WHERE o.session_id=router_bindings.id
+                          AND o.path LIKE '%/compact' AND o.finished=0)""")
+    for binding in pending:
+        try:
+            async with state.operations.delivery_lock('idle-file:' + binding['id']):
+                if await revoke_remote(state.store, state.nodes, binding):
+                    state.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (binding['id'],))
+        except (GateError, ValueError):
+            continue
+
+
+async def revoke_remote(store, nodes, binding):
+    row = store._one('SELECT idle_file_revoke FROM router_bindings WHERE id=?', (binding['id'],))
+    if not row or not row['idle_file_revoke']:
+        return False
+    target = json.loads(row['idle_file_revoke'])
+    if target.get('settled') is True:
+        return True
+    # Stable for all close paths and repeat attempts after a Gate restart.
+    response = await nodes.request(target['node_id'], 'DELETE', _session_path(target),
+                                   expected_boot=target['boot_id'], request_id=target['command'])
+    doc = response.json() if response.status_code == 200 else None
+    settled = isinstance(doc, dict) and doc.get('ok') is True
+    if response.status_code == 404 and not has_scoped_operation(store, binding['id']):
+        # A legacy closed SID can return 404 on DELETE. Confirm its closed
+        # journal and absence of an idle grant on the original authenticated boot.
+        original = dict(binding, **target)
+        metadata = await _metadata(nodes, original)
+        settled = metadata.get('closed') is True and 'idleFileRecovery' not in metadata
+    if settled:
+        store._exec('UPDATE router_bindings SET idle_file_revoke=? WHERE id=? AND idle_file_revoke=?',
+                    (json.dumps({**target, 'settled': True}), binding['id'], row['idle_file_revoke']))
+        return True
+    return False

@@ -17,6 +17,8 @@ from .errors import GateError, GateRoute
 
 BODY_LIMIT = 64 * 1024 * 1024
 RESULT_LIMIT = 96 * 1024 * 1024
+# Local queue class for protocol-3 pollers that explicitly forward both upload headers.
+IDLE_FILE_WORK = 4
 RESPONSE_HEADERS = frozenset({
     'content-type', 'retry-after', 'x-atlas-command-state', 'x-atlas-create-outcome',
     'x-atlas-create-key', 'x-atlas-input-recovery', 'x-atlas-node', 'x-atlas-boot',
@@ -98,6 +100,8 @@ class Channel:
         payload = json.dumps(envelope)
         now = time.time()
         required = 3 if adaptive else 2 if path.startswith('/v1/recovery/') else 1
+        if original_upload and not adaptive and 'x-atlas-idle-file-command' in httpx.Headers(headers):
+            required = IDLE_FILE_WORK
         self.store._exec("INSERT INTO node_work(id,node_id,method,path,request,state,deadline,created,required_protocol) VALUES (?,?,?,?,?,'queued',?,?,?)", (rid, node_id, method, path, payload, now + 70, now, required))
         while time.time() < now + 70:
             row = self.store._one("SELECT state,status,response,response_headers FROM node_work WHERE id=?", (rid,))
@@ -156,7 +160,8 @@ class Channel:
         if not row:
             raise GateError(404, "not_found", "команда принадлежит другому узлу или отсутствует")
         required = row['required_protocol']
-        if required >= 2 and headers.get('x-atlas-transport-contract') not in ({'2', '3'} if required == 2 else {'3'}):
+        allowed = {2: {'2', '3'}, 3: {'3'}, IDLE_FILE_WORK: {'4'}}
+        if required >= 2 and headers.get('x-atlas-transport-contract') not in allowed.get(required, ()):
             raise GateError(409, 'node_protocol_error', 'Ответ не подтвердил требуемый протокол connector')
         if row["state"] == "complete":
             if row["status"] != status or row["response"] != body or json.loads(row['response_headers'] or '{}') != headers:
@@ -175,6 +180,9 @@ class ChannelClient:
 
     def supports_adaptive_files(self):
         return self.channel.poll_protocol.get(self.node_id, 0) >= 3
+
+    def supports_idle_file_recovery(self):
+        return self.channel.poll_protocol.get(self.node_id, 0) == IDLE_FILE_WORK
 
     async def request(self, method, path, **kwargs):
         return await self.channel.request(self.node_id, method, path, **kwargs)
@@ -273,7 +281,10 @@ async def work(request: Request):
     protocol = request.query_params.get('protocol', '1')
     if protocol not in ('1', '2', '3'):
         raise GateError(422, 'node_protocol_error', 'неподдержанная версия connector')
-    return {"work": await state(request).channel.poll(node_id, disconnected=request.is_disconnected, authorized=authorized, protocol=int(protocol))}
+    supports_idle_files = protocol == '3' and request.query_params.get('idleFileRecovery') == '1'
+    level = IDLE_FILE_WORK if supports_idle_files else int(protocol)
+    return {"work": await state(request).channel.poll(node_id, disconnected=request.is_disconnected,
+                                                     authorized=authorized, protocol=level)}
 
 
 class NodeBodyLimit:

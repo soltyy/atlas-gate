@@ -65,6 +65,10 @@ class Operations:
             store._exec('ALTER TABLE router_operations ADD COLUMN admission_rejection TEXT')
         if 'file_preflight' not in columns:
             store._exec('ALTER TABLE router_operations ADD COLUMN file_preflight TEXT')
+        if 'idle_file_scope' not in columns:
+            store._exec('ALTER TABLE router_operations ADD COLUMN idle_file_scope TEXT')
+        store._exec("""CREATE INDEX IF NOT EXISTS router_idle_file_source ON router_operations(session_id)
+                       WHERE idle_file_scope IS NOT NULL""")
         store._exec("""CREATE INDEX IF NOT EXISTS router_steer_identity ON router_operations(
             device_id,session_id,json_extract(steer,'$.clientMessageId')) WHERE steer IS NOT NULL""")
         store._exec("""CREATE INDEX IF NOT EXISTS router_steer_owner_identity ON router_operations(
@@ -263,7 +267,7 @@ class Operations:
             raise GateError(422, 'invalid_request', 'request_id должен содержать 1..200 знаков')
         return hashlib.sha256((device.device_id + ':' + request_id).encode()).hexdigest()
 
-    def begin(self, device, binding, method, path, body, request_id=None, turn_id=None, quota_day=None, quota_limit=None, nodes=None, validate_new=None, body_digest=None, steer=None):
+    def begin(self, device, binding, method, path, body, request_id=None, turn_id=None, quota_day=None, quota_limit=None, nodes=None, validate_new=None, body_digest=None, steer=None, *, keyed_file=False, file_scope=None):
         # Ходы имеют стабильный ID протокола, поэтому даже старый клиент не запускает дубль prompt.
         rid = request_id or (f"prompt:{binding['id']}:{turn_id}" if turn_id else str(uuid.uuid4()))
         rid = self.key(device, rid)
@@ -285,6 +289,15 @@ class Operations:
                         raise GateError(409, 'idempotency_conflict', 'Исходный target boot команды изменён')
                     db.execute('COMMIT')
                     return dict(old), False
+                if keyed_file:
+                    current = db.execute("""SELECT b.*,d.revoked_at FROM router_bindings b
+                        JOIN devices d USING(device_id) WHERE b.id=? AND b.status='ready'
+                        AND b.idle_file_revoke IS NULL AND d.org=b.org AND d.revoked_at IS NULL""", (binding['id'],)).fetchone()
+                    if (not current or (current['org'], current['device_id'], current['local_id'], current['node_id'], current['boot_id']) !=
+                            (device.org, device.device_id, binding['local_id'], binding['node_id'], binding['boot_id'])):
+                        raise GateError(404, 'not_found', 'Активная файловая сессия не найдена')
+                    if file_scope and (file_scope['sdk_id'], file_scope['sdk_alias']) != (current['sdk_id'], current['sdk_alias']):
+                        raise GateError(409, 'router_identity_mismatch', 'Привязка файловой операции изменилась')
                 if steer is not None:
                     original = db.execute("""SELECT id,session_id,steer FROM router_operations WHERE device_id=?
                         AND steer IS NOT NULL AND json_extract(steer,'$.clientMessageId')=?
@@ -336,6 +349,8 @@ class Operations:
                     (rid, device.device_id, binding["id"], turn_id, fingerprint, binding["node_id"], method, path, quota_day, time.time()))
                 db.execute("UPDATE router_operations SET units=?,boot_id=? WHERE id=?", (units, binding.get("boot_id"), rid))
                 db.execute('UPDATE router_operations SET body_sha256=? WHERE id=?', (body_digest or body_sha256(body), rid))
+                if file_scope:
+                    db.execute('UPDATE router_operations SET idle_file_scope=? WHERE id=?', (json.dumps(file_scope), rid))
                 if steer is not None:
                     db.execute('UPDATE router_operations SET steer=? WHERE id=?', (json.dumps(steer), rid))
                 db.execute("COMMIT")
@@ -409,7 +424,7 @@ class Operations:
     def unknown(self, rid):
         self.store._exec("UPDATE router_operations SET state='unknown' WHERE id=? AND state!='complete'", (rid,))
 
-    def file_dispatch_guard(self, op, binding, *, refusal=None, response=None):
+    def file_dispatch_guard(self, op, binding, *, refusal=None, response=None, idle=False):
         """Record a local preflight refusal, or consume its evidence before an upload retry."""
         local_id = binding['local_id']
         if (not local_id or op['method'] != 'POST' or not op['body_sha256'] or not op['boot_id']
@@ -434,10 +449,13 @@ class Operations:
         return bool(self.store._exec("""UPDATE router_operations SET state=?,status=?,response=?,file_preflight=?
             WHERE id=? AND state IN ('prepared','unknown') AND status IS NULL AND response IS NULL
             AND file_preflight IS ? AND EXISTS (SELECT 1 FROM router_bindings
-            WHERE id=? AND device_id=? AND org=? AND local_id=? AND node_id=? AND boot_id=? AND status='ready')""",
+            WHERE id=? AND device_id=? AND org=? AND local_id=? AND node_id=? AND boot_id=?
+            AND idle_file_revoke IS NULL AND (status='ready' OR (status='closed' AND ?))
+            AND EXISTS (SELECT 1 FROM devices d WHERE d.device_id=router_bindings.device_id
+                        AND d.org=router_bindings.org AND d.revoked_at IS NULL))""",
             ('complete' if terminal else 'unknown', 503 if terminal else None, response.text if terminal else None,
              evidence if refusal is not None and refusal.retryable else None, op['id'], previous, binding['id'],
-             binding['device_id'], binding['org'], local_id, binding['node_id'], binding['boot_id'])))
+             binding['device_id'], binding['org'], local_id, binding['node_id'], binding['boot_id'], idle)))
 
     def observe_steer(self, rid, receipt):
         with self.store._lock:

@@ -81,12 +81,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     state.context_task = asyncio.create_task(state.context_windows.run(), name="atlas-context-sync")
     async def recovery():
         from .agent import _watch
+        from .idle_files import reconcile_revocations
         await state.ready.wait()
         watched = set()
         synchronized = 0
         while True:
             await state.routing.reconcile()
             await state.operations.reconcile(state.nodes)
+            await reconcile_revocations(state)
             if time.monotonic() - synchronized > 30:
                 await state.routing.sync_bindings()
                 synchronized = time.monotonic()
@@ -361,11 +363,23 @@ async def revoke_device(state: GateState, device_id: str) -> dict[str, Any]:
     dev = state.store.device(device_id)
     if dev is None:
         raise GateError(404, "not_found", "устройство не найдено")
-    state.store.device_revoke(device_id)
     closed = 0
-    bindings = state.store._all("SELECT * FROM router_bindings WHERE device_id=? AND status='ready'", (device_id,))
     from urllib.parse import quote
+    from . import idle_files
+    bindings = idle_files.revoke_device(state.store, device_id)
     for binding in bindings:
+        if idle_files.requires_withdrawal(state.store, binding):
+            idle_files.revoke_locally(state.store, binding)
+            try:
+                async with state.operations.delivery_lock('idle-file:' + binding['id']):
+                    if await idle_files.revoke_remote(state.store, state.nodes, binding):
+                        state.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (binding['id'],))
+                        closed += 1
+            except (GateError, ValueError):
+                log.warning("отзыв файловой сессии %s ожидает сверки", binding['id'])
+            continue
+        if binding['status'] == 'closed':
+            continue
         state.store._exec("UPDATE router_bindings SET status='closing' WHERE id=?", (binding["id"],))
         try:
             binding = await state.routing.recover_boot(binding)
