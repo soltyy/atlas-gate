@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from atlas_gate.gate.crypto import sha256_hex
-from atlas_gate.gate.errors import GateError
+from atlas_gate.gate.errors import GateError, GateFreshNodeError
 from atlas_gate.gate.operations import Operations, body_sha256
 from atlas_gate.gate.orgs import OrgConfig
 from atlas_gate.gate.recovery import Recovery, router
@@ -487,6 +487,63 @@ async def test_ready_binding_closed_callback_requires_its_original_boot_and_unam
     assert nodes.journal_reads and all(node == "node" and boot == "boot" for node, _, boot in nodes.journal_reads)
     assert all(method == "GET" and "/v1/sessions/local-another-session/" not in path for method, path, _ in nodes.calls)
     assert not nodes.native_count
+
+
+@pytest.mark.parametrize("provenance", ["downstream_not_sent", "gate_not_sent", "answered_claims_not_sent"])
+async def test_closed_callback_distinguishes_internal_admission_proof_from_public_response(recovery_http, provenance):
+    client, state, nodes = recovery_http
+    ref, operations, stop_key, _ = stopped_callback_source(state, nodes, binding_status="ready")
+    effect = operations[-1]
+    effect["stopRequestId"] = stop_key
+    binding = state.store._one("SELECT * FROM router_bindings WHERE id=?", (ref["sessionId"],))
+    device = owner(state)
+    if provenance == "answered_claims_not_sent":
+        op, _ = state.operations.begin(device, binding, "POST", "/v1/sessions/local-old/tool_result",
+                                       {"callId": effect["callId"], "content": "other result"}, request_id="alternate-key")
+        state.operations.complete(op["id"], httpx.Response(409, json={
+            "status": "answered", "callId": effect["callId"], "deliveryState": "not_sent"}))
+    else:
+        body = {"id": "unrelated-prompt", "text": "old request"}
+        path = "/v1/sessions/local-old/prompt"
+        op, _ = state.operations.begin(device, binding, "POST", path, body, request_id=body["id"], turn_id=body["id"])
+        response = httpx.Response(503, json={"error": {"code": "node_unavailable", "deliveryState": "not_sent"}})
+        if provenance == "gate_not_sent":
+            failure = GateFreshNodeError("failed before forwarding", node_id="node", method="POST",
+                                         path=path, reason="identity_unconfirmed")
+            state.operations.complete(op["id"], response, pre_dispatch=(binding, failure))
+        else:
+            state.operations.complete(op["id"], response)
+        saved = state.store._one("SELECT * FROM router_operations WHERE id=?", (op["id"],))
+        assert state.operations._prompt_rejection(saved, device, binding, body_sha256(body)) == (provenance == "gate_not_sent")
+        if provenance == "gate_not_sent":
+            assert json.loads(saved["admission_rejection"])["dispatchStarted"] is False
+    inv = await inventory(client, [ref])
+    snapshot, _ = await case(client, inv, ref, operations, checkpoint=8, transport_goal="none",
+                             cancelled=True, closed_callback=True)
+    expected = "delivery_closed" if provenance == "gate_not_sent" else "effect_unknown"
+    assert snapshot["operations"][-1]["outcome"] == expected
+    assert any(a["kind"] == "apply_closed_callback" for a in snapshot["actions"]) == (provenance == "gate_not_sent")
+    assert all(method == "GET" for method, _, _ in nodes.calls)
+
+
+@pytest.mark.parametrize("blocker", [None, "journal_input", "same_call_other_turn"])
+async def test_closed_callback_canonical_accepted_result_must_match_the_claimed_call(recovery_http, blocker):
+    client, state, nodes = recovery_http
+    ref, operations, stop_key, _ = stopped_callback_source(state, nodes, blocker, binding_status="ready")
+    effect = operations[-1]
+    effect["stopRequestId"] = stop_key
+    binding = state.store._one("SELECT * FROM router_bindings WHERE id=?", (ref["sessionId"],))
+    result, _ = state.operations.begin(owner(state), binding, "POST", "/v1/sessions/local-old/tool_result",
+                                       {"callId": effect["callId"], "content": "previously received"},
+                                       request_id=effect["requestId"])
+    state.operations.complete(result["id"], httpx.Response(200, json={"status": "accepted", "callId": effect["callId"]}))
+    inv = await inventory(client, [ref])
+    snapshot, _ = await case(client, inv, ref, operations, checkpoint=8, transport_goal="none",
+                             cancelled=True, closed_callback=True)
+    assert snapshot["operations"][-1]["outcome"] == ("accepted" if blocker is None else "effect_unknown")
+    assert "apply_closed_callback" not in [a["kind"] for a in snapshot["actions"]]
+    assert [f["body"]["kind"] for f in snapshot["evidence"]].count("tool_effect") == int(blocker is None)
+    assert all(method == "GET" for method, _, _ in nodes.calls)
 
 
 async def test_closed_callback_cannot_retire_a_different_local_source(recovery_http):

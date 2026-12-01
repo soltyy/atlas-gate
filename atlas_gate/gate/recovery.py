@@ -817,8 +817,8 @@ class Recovery:
             if other == call_id and row["status"] < 400:
                 return False
             if closed_callback:
-                if row["status"] >= 400 and self._not_sent(response):
-                    continue
+                if self._not_sent(response):
+                    return False  # A relay's response alone cannot establish what reached Router.
                 known = ((row["status"] == 200 and status == "accepted") or
                          (row["status"] == 409 and status in ("answered", "turn_not_waiting", "unknown_call")))
                 if not known or not isinstance(other, str) or not other.strip() or (other == call_id and status == "answered"):
@@ -886,17 +886,8 @@ class Recovery:
         if (last.get("ok") is not False or last.get("outcomeUnknown") is True or last.get("willRetry") is True
                 or last.get("kind") == "command_outcome_unknown"):
             return None
-        calls = [e for e in journal["events"] if e.get("id") == turn and e.get("type") == "tool_call" and e.get("callId") == call]
-        if len(calls) != 1:
-            return None
-        event = calls[0]
-        if not isinstance(event.get("name"), str) or not event["name"] or not isinstance(event.get("input"), dict):
-            return None
-        try:
-            digest = body_sha256({"name": event["name"], "arguments": event["input"]})
-        except (TypeError, ValueError):
-            return None
-        if (digest != operation["bodySha256"]
+        event = self._callback_event(journal, operation)
+        if (event is None
                 or not await self._unique_closed_callback(binding, device, path, turn, call, journals)
                 or not self._no_tool_delivery(device, binding, key, call, closed_callback=True)):
             return None
@@ -905,10 +896,27 @@ class Recovery:
                 "terminal": journal["terminal"],
                 "stopReceipt": {"state": "complete", "status": 200, "body": reply}}
 
+    @staticmethod
+    def _callback_event(journal, operation):
+        calls = [event for event in journal["events"] if event.get("type") == "tool_call"
+                 and event.get("callId") == operation["callId"]]
+        if len(calls) != 1:
+            return None
+        event = calls[0]
+        if (event.get("id") != operation["turnId"] or not isinstance(event.get("name"), str)
+                or not event["name"] or not isinstance(event.get("input"), dict)):
+            return None
+        try:
+            digest = body_sha256({"name": event["name"], "arguments": event["input"]})
+        except (TypeError, ValueError):
+            return None
+        return event if digest == operation["bodySha256"] else None
+
     async def _unique_closed_callback(self, binding, device, path, turn, call, journals):
         # A legacy interrupt addresses a session. A callId reused by a different turn cannot identify its owner.
         prompts = self.store._all(
-            "SELECT device_id,node_id,method,path,turn_id,state,status,response FROM router_operations"
+            "SELECT id,created,device_id,node_id,boot_id,method,path,turn_id,state,status,response,"
+            "body_sha256,admission_rejection FROM router_operations"
             " WHERE session_id=? AND path LIKE '%/prompt'", (binding["id"],))
         for prompt in prompts:
             if (prompt["device_id"] != device.device_id or prompt["node_id"] != binding["node_id"]
@@ -916,11 +924,8 @@ class Recovery:
                     or prompt["state"] != "complete" or type(prompt["status"]) is not int):
                 return False
             if prompt["status"] >= 400:
-                try:
-                    if self._not_sent(json.loads(prompt["response"])):
-                        continue
-                except (TypeError, ValueError):
-                    pass
+                if self.state.operations._prompt_rejection(prompt, device, binding, prompt["body_sha256"]):
+                    continue
                 return False
             other = prompt["turn_id"]
             if not other or not 200 <= prompt["status"] < 300:
@@ -1086,6 +1091,12 @@ class Recovery:
                 or not any(event.get("id") == turn and event.get("type") == "tool_call"
                            and event.get("callId") == call for event in journal["events"])):
             return None
+        if operation.get("stopRequestId"):
+            path = "/v1/sessions/" + quote(binding["local_id"], safe="")
+            if (op["node_id"] != binding["node_id"] or op["method"] != "POST" or op["path"] != path + "/tool_result"
+                    or not self._callback_event(journal, operation)
+                    or not await self._unique_closed_callback(binding, device, path, turn, call, journals)):
+                return None
         return {"operation": operation, "sessionId": binding["id"], "turnId": turn,
                 "receipt": {"callId": call, "status": "accepted"}, "resultBodySha256": op["body_sha256"]}
 
