@@ -380,9 +380,10 @@ class Nodes:
             headers["Idempotency-Key"] = request_id
         if tool_result_turn is not None:
             params = {"toolResultTurn": tool_result_turn}
-        trace = CreateWireTrace() if node.transport == "direct" and (method, path) == ("POST", "/v1/sessions") else None
+        direct_http = node.transport == "direct" and isinstance(client, httpx.AsyncClient)
+        trace = CreateWireTrace() if direct_http and (method, path) == ("POST", "/v1/sessions") else None
         try:
-            options = {"timeout": httpx.Timeout(connect=5, read=None, write=70, pool=5)} if path.endswith("/compact") and self.config[node_id].transport != 'connector' else {}
+            options = {"timeout": httpx.Timeout(connect=5, read=None, write=70, pool=5)} if path.endswith("/compact") and direct_http else {}
             if trace:
                 headers["X-Atlas-Trace-Id"] = trace.id
                 options["extensions"] = {"trace": trace.on_event}
