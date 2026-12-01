@@ -497,7 +497,8 @@ async def _read_command_receipt(sid, command_id, request, device, *, request_key
         return _pending_control(current, idle_file=idle)
     import httpx
     return await _public_operation(state, binding, current,
-                                   httpx.Response(current["status"], content=current["response"].encode()))
+                                   httpx.Response(current["status"], content=current["response"].encode()),
+                                   lookup=request_key is not None)
 
 
 @router.get('/harness/agent/sessions/{sid}/commands')
@@ -620,15 +621,15 @@ def _tool_result_pending(op):
                      command_id=op["id"])
 
 
-async def _public_operation(state, binding, op, response):
+async def _public_operation(state, binding, op, response, *, lookup=False):
     if file_upload_path(op['method'], op['path']):
         try:
             doc = response.json()
         except ValueError:
             doc = None
-        if isinstance(doc, dict) and 'idleFileRecovery' in doc:
+        if isinstance(doc, dict) and ('idleFileRecovery' in doc or lookup and op.get('idle_file_scope')):
             import httpx
-            doc = await idle_files.project_ack(state, binding, op, doc, response.status_code)
+            doc = await idle_files.project_ack(state, binding, op, doc, response.status_code, lookup=lookup)
             response = httpx.Response(response.status_code, json=doc)
     return _operation_response(response, op)
 

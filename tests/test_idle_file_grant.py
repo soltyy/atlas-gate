@@ -19,6 +19,9 @@ async def idle_source(upload_case, monkeypatch):
     peer.sdk_status = 200
     peer.closed = False
     peer.metadata_status = 200
+    peer.close_on_post = True
+    peer.metadata_reads = 0
+    peer.original_ack = ACK
     peer.revoke_status = 200
     peer.deletes = []
     proof = {'version': 1, 'sessionId': 'local', 'sdkSessionId': 'private-native', 'nodeId': NODE, 'bootId': BOOT}
@@ -27,17 +30,20 @@ async def idle_source(upload_case, monkeypatch):
 
     def handle(request):
         if (request.method, request.url.path) == ('GET', '/v1/sessions/local/reconcile'):
+            peer.metadata_reads += 1
             return httpx.Response(peer.metadata_status, json={'id': 'local', 'sdkSessionId': 'private-native',
                 'nodeId': NODE, 'bootId': peer.boot, 'closed': peer.closed,
                 **({'idleFileRecovery': peer.proof} if peer.closed and peer.proof else {})})
         if (request.method, request.url.path) == ('POST', PATH):
             # The source closed after Gate's positive metadata read and durable
             # admission but before Router received the request.
-            peer.closed = True
+            peer.closed = peer.close_on_post
             assert request.headers['X-Atlas-Idle-File-Command'] == command
             assert request.headers['X-Atlas-Idle-File-Body-SHA256'] == body_sha256(json.loads(BODY))
             peer.uploads.append(request.content)
-            ack = {**ACK, 'idleFileRecovery': proof}
+            ack = dict(peer.original_ack)
+            if peer.closed:
+                ack['idleFileRecovery'] = proof
             peer.receipt = {'state': 'complete', 'status': 200, 'response': ack}
             return httpx.Response(200, json=ack)
         if (request.method, request.url.path) == ('DELETE', '/v1/sessions/local'):
@@ -130,3 +136,29 @@ async def test_unused_idle_grant_revoked_even_if_gate_never_cached_it(idle_sourc
     assert len(set(peer.deletes)) == 1 and peer.proof is None
     assert not peer.uploads
     assert not gate.store._all("SELECT id FROM router_operations WHERE method='POST'")
+
+
+@pytest.mark.parametrize('bad_file', [None, 'sha256', 'sizeBytes', 'requestId'])
+async def test_cached_open_ack_reconciles_after_later_idle_without_another_upload(idle_source, bad_file):
+    client, gate, peer = idle_source
+    peer.close_on_post = False
+    if bad_file == 'sha256':
+        peer.original_ack = {**ACK, 'files': [{**ACK['files'][0], 'id': 'a' * 64, 'sha256': 'a' * 64}]}
+    elif bad_file == 'sizeBytes':
+        peer.original_ack = {**ACK, 'files': [{**ACK['files'][0], 'sizeBytes': 5}]}
+    elif bad_file == 'requestId':
+        peer.original_ack = {**ACK, 'requestId': 'other-request'}
+    sent = await upload(client)
+    assert sent.status_code == 200 and sent.json() == peer.original_ack
+    assert peer.metadata_reads == 1  # only the original admission check
+    peer.closed = True
+    public = await lookup(client)
+    assert public.status_code == 200
+    wanted = dict(peer.original_ack)
+    if bad_file is None:
+        wanted['idleFileRecovery'] = {'version': 1, 'sessionId': SID, 'sdkSessionId': 'history'}
+    assert public.json() == wanted
+    row = gate.store._one("SELECT response FROM router_operations WHERE method='POST'")
+    assert json.loads(row['response']) == peer.original_ack and peer.uploads == [BODY]
+    peer.proof = None
+    assert (await lookup(client)).json() == peer.original_ack

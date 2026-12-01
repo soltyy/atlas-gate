@@ -1,7 +1,8 @@
 """Narrow, boot-pinned authority for an existing ordinary file command."""
+import asyncio
+import base64
 import hashlib
 import json
-import re
 import time
 from urllib.parse import quote
 
@@ -53,9 +54,27 @@ async def admission_scope(state, binding, body):
         return None
     if doc.get('closed') is True:
         raise GateError(404, 'not_found', 'Исходная сессия закрыта для новых файлов')
-    if doc.get('closed') is not False or not isinstance(body.get('attachments'), list):
+    if doc.get('closed') is not False or not isinstance(body.get('id'), str) or not isinstance(body.get('attachments'), list):
         return None
-    return {**{k: binding[k] for k in _OWNER}, 'requestId': body.get('id'), 'count': len(body['attachments'])}
+    files = await asyncio.to_thread(_file_identities, body['attachments'])
+    if not files:
+        return None
+    return {**{k: binding[k] for k in _OWNER}, 'requestId': body.get('id'), 'files': files}
+
+
+def _file_identities(attachments):
+    identities = []
+    for item in attachments:
+        if not isinstance(item, dict) or not isinstance(item.get('data'), str):
+            return None
+        try:
+            data = base64.b64decode(item['data'], validate=True)
+        except ValueError:
+            return None
+        if not data:
+            return None
+        identities.append([hashlib.sha256(data).hexdigest(), len(data)])
+    return identities
 
 
 def authorized(store, binding, op):
@@ -99,19 +118,23 @@ async def grant(state, binding, op):
     return None
 
 
-async def project_ack(state, binding, op, doc, status):
+async def project_ack(state, binding, op, doc, status, *, lookup=False):
     # Always strip the Router-private proof, including for old/foreign/malformed receipts.
-    if not isinstance(doc, dict) or 'idleFileRecovery' not in doc:
-        return doc
     result = dict(doc)
-    proof = result.pop('idleFileRecovery')
+    proof = result.pop('idleFileRecovery', None)
+    if 'idleFileRecovery' in doc:
+        if not _valid_proof(proof, binding):
+            return result
+    elif not lookup:
+        return result
     scope = json.loads(op.get('idle_file_scope') or '{}')
     files = doc.get('files')
-    if (200 <= status < 300 and _valid_proof(proof, binding) and doc.get('requestId') == scope.get('requestId')
-            and isinstance(files, list) and len(files) == scope.get('count') and
-            all(isinstance(f, dict) and isinstance(f.get('id'), str) and f.get('sha256') == f['id']
-                and re.fullmatch('[0-9a-f]{64}', f['id']) and type(f.get('sizeBytes')) is int
-                and f['sizeBytes'] >= 0 for f in files)):
+    expected = scope.get('files')
+    if (200 <= status < 300 and isinstance(scope.get('requestId'), str) and doc.get('requestId') == scope['requestId']
+            and expected and isinstance(files, list) and len(files) == len(expected) and
+            all(isinstance(f, dict) and f.get('id') == ident and f.get('sha256') == ident
+                and type(f.get('sizeBytes')) is int and f['sizeBytes'] == size
+                for f, (ident, size) in zip(files, expected))):
         public = await grant(state, binding, op)
         if public:
             result['idleFileRecovery'] = public
