@@ -415,6 +415,36 @@ async def test_closed_callback_recovers_same_native_history_after_three_unresolv
     assert not nodes.native_count
 
 
+@pytest.mark.parametrize("seq_fields", [{}, {"seq": 3}, {"seq": "4"}, {"seq": True}, {"seq": None}],
+                         ids=["archived", "conflict", "string", "boolean", "null"])
+async def test_closed_callback_terminal_sequence_from_archived_router_receipt(recovery_http, seq_fields):
+    client, state, nodes = recovery_http
+    ref, operations, stop_key, _ = stopped_callback_source(state, nodes)
+    turn = ref["sourceRunId"]
+    operations[-1]["stopRequestId"] = stop_key
+    terminal_event = nodes.turns[turn][-1]
+    assert terminal_event["seq"] == len(nodes.turns[turn]) == 4
+    # Router archives the receipt without its sequence. Status and the last event retain it.
+    receipt = {key: value for key, value in terminal_event.items() if key != "seq"}
+    nodes.turn_receipts[turn] = {**receipt, **seq_fields}
+    inv = await inventory(client, [ref])
+    snapshot, _ = await case(client, inv, ref, operations, checkpoint=8, transport_goal="none",
+                             cancelled=True, closed_callback=True, observation={"turnId": turn, "lastAppliedSeq": 4})
+    prompt = next(e["body"]["payload"] for e in snapshot["evidence"] if e["body"]["kind"] == "prompt")
+    assert prompt["seq"] == 4 and prompt["events"] == []
+    assert prompt["terminal"] == nodes.turn_receipts[turn]
+    actions = [a["kind"] for a in snapshot["actions"]]
+    if seq_fields:
+        assert snapshot["operations"][-1]["outcome"] == "effect_unknown"
+        assert "apply_closed_callback" not in actions
+    else:
+        assert snapshot["operations"][-1]["outcome"] == "delivery_closed"
+        assert "apply_closed_callback" in actions
+        proof = next(e["body"]["payload"] for e in snapshot["evidence"] if e["body"]["kind"] == "tool_effect")
+        assert proof["terminalSeq"] == 4 and proof["terminal"] == {**receipt, "seq": 4}
+    assert all(method == "GET" for method, _, _ in nodes.calls)
+
+
 @pytest.mark.parametrize("blocker", [
     "opt_out", "not_cancelled", "no_stop_key", "wrong_key", "journal_call", "journal_input", "wrong_turn",
     "wrong_terminal", "receipt_call", "unsettled", "pending_stop", "accepted_result", "pending_result", "alternate_accepted",

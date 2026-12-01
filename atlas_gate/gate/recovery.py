@@ -883,6 +883,9 @@ class Recovery:
         if not journal:
             return None
         last = journal["events"][-1]
+        terminal = journal["terminal"]
+        if "seq" in terminal and (type(terminal["seq"]) is not int or terminal["seq"] != last["seq"]):
+            return None
         if (last.get("ok") is not False or last.get("outcomeUnknown") is True or last.get("willRetry") is True
                 or last.get("kind") == "command_outcome_unknown"):
             return None
@@ -893,7 +896,7 @@ class Recovery:
             return None
         return {"operation": operation, "sessionId": binding["id"], "turnId": turn, "callId": call,
                 "deliveryState": "closed", "stopCommandId": stop_id, "toolCallSeq": event["seq"], "terminalSeq": journal["seq"],
-                "terminal": journal["terminal"],
+                "terminal": {**terminal, "seq": last["seq"]},
                 "stopReceipt": {"state": "complete", "status": 200, "body": reply}}
 
     @staticmethod
