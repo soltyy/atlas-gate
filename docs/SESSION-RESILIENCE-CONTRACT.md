@@ -633,6 +633,67 @@ Gate действует автоматически в рамках уже раз
 attempt без нового вопроса пользователю; coordinator обязан проверить этот допуск,
 а не вводить дополнительное подтверждение каждой штатной сетевой попытки.
 
+#### Закрытие callback инструмента по подтверждённому Stop
+
+Клиент, поддерживающий `apply_closed_callback`, объявляет его в
+`permissions.allowedRecovery` нового manifest с `businessReplayAllowed=false` и
+`control.cancelled=true`. В операции `tool_effect` с `localState=effect_unknown`
+он передаёт `stopRequestId` — исходный ключ Stop из локальной записи этого хода.
+Сохраняются `requestId` результата, `turnId`, `callId` и `bodySha256` входа.
+При переходе со старого клиента регистрируется новая версия inventory с новым
+ключом регистрации. Ранее сформированные manifests и исходный ключ Stop неизменяемы.
+
+Gate сопоставляет квитанцию Stop и журнал исходного хода в его привязке
+со статусом `ready` или `closed`. Открытая сессия сохраняет исходные SDK ID и alias.
+Квитанция относится к
+тому же владельцу, привязке и Router; в ней `ok=true`, `settled=true`, а
+`closedCalls` содержит целевой вызов. Журнал содержит исходный `tool_call`
+с совпадающим хешем объекта `{"name": name, "arguments": input}` и терминальное
+событие `turn_interrupted`. Старый Stop адресован всей сессии, поэтому Gate также
+проверяет журналы остальных допущенных ходов этой привязки. Целевой `callId` должен
+относиться к одному ходу. При противоречивых или неполных свидетельствах
+операция остаётся на сверке. Подлинная квитанция приёма результата имеет приоритет.
+
+При подтверждённом закрытии операция получает `outcome=delivery_closed`.
+Дескриптор действия содержит `executor=harness`, `kind=apply_closed_callback`,
+`id`, `sourceSessionId`, `sourceRunId`, `sourceCheckpointVersion`, `evidenceId`
+и `evidenceSha256`. Факт v1 сохраняет `issuer=gate`, `kind=tool_effect` и
+обычный `storeEpoch`. Пример полей `payload` (в `operation` возвращается весь
+дескриптор из manifest):
+
+```json
+{
+  "operation": {
+    "kind": "tool_effect", "requestId": "tool-result:session-A:call-C",
+    "turnId": "turn-T", "callId": "call-C", "bodySha256": "<SHA-256 входа>",
+    "localState": "effect_unknown", "outputRef": "local:source-S:call-C",
+    "stopRequestId": "stop-key-K"
+  },
+  "sessionId": "session-A", "turnId": "turn-T", "callId": "call-C",
+  "deliveryState": "closed", "stopCommandId": "<ID исходной команды Stop>",
+  "stopReceipt": {
+    "state": "complete", "status": 200,
+    "body": {"ok": true, "settled": true, "closedCalls": ["call-C"]}
+  },
+  "toolCallSeq": 3, "terminalSeq": 4,
+  "terminal": {"id": "turn-T", "type": "result", "ok": false, "code": "turn_interrupted"}
+}
+```
+
+Числа последовательности берутся из журнала. Поле `stopReceipt.body` содержит
+полный JSON-ответ исходной операции Stop, включая дополнительные поля.
+`terminal` содержит подтверждённую терминальную квитанцию этого хода, в том числе
+при потере терминального события на клиенте.
+EDT сверяет факт с собственной записью Stop и входом инструмента, сохраняет
+локальный вывод и атомарно фиксирует `phase=delivery_stopped` с квитанцией для
+outbox. Это устанавливает судьбу доставки; исход выполнения команды остаётся
+таким, каким его зафиксировал исполнитель. После клиентского ACK Gate учитывает
+только исторические cases того же `sourceRef` и `clientStoreEpoch`, все операции
+которых покрыты подтверждённым manifest.
+Терминальный исход prompt подтверждается отдельно. Повтор ACK идемпотентен.
+Эта операция не инициирует prompt, вызов инструмента, новое прерывание или создание
+пустой SDK-истории.
+
 ### 8.6. Отдельный контракт terminal continuation
 
 Gate #77 / Router #96 описывают **ещё не поставленное** безопасное продолжение

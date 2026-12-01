@@ -26,6 +26,8 @@ class ControlledNodes:
         self.config = {"node": SimpleNamespace(enabled=True, orgs=["org"], routes=["sub"], transport="direct")}
         self.snapshots = {"node": {"bootId": "boot", "observed": time.monotonic(), "ready": True}}
         self.calls, self.turns, self.commands, self.cases = [], {}, {}, {}
+        self.turn_receipts = {}
+        self.journal_reads = []
         self.native_available, self.native_resumed, self.native_count = False, False, 0
         self.native_receipts, self.native_steps = {}, {}
         self.native_denied, self.native_failure = False, False
@@ -41,6 +43,8 @@ class ControlledNodes:
     async def request(self, node, method, path, *, content=b"", params=None, expected_boot=None, request_id=None):
         assert node == "node"
         self.calls.append((method, path, request_id))
+        if "/turns/" in path:
+            self.journal_reads.append((node, path, expected_boot))
         return await self.client.request(method, path, content=content, params=params,
                                          headers={"Idempotency-Key": request_id} if request_id else {})
 
@@ -64,7 +68,7 @@ async def recovery_http(tmp_path):
             if not events:
                 return JSONResponse({"detail": "turn_not_found"}, status_code=404)
             if path.endswith("/receipt"):
-                return events[-1]
+                return nodes.turn_receipts.get(tid, events[-1])
             if path.endswith("/events"):
                 after = int(request.query_params.get("after", 0))
                 selected = [event for event in events if event["seq"] > after][:2]
@@ -141,17 +145,22 @@ def admit(state, sid=None, **kwargs):
         generation=branch["generation"], control_epoch=branch["control_epoch"], **kwargs)
 
 
-def source(state, nodes, sid="old", *, tool=True, terminal=True):
+def source(state, nodes, sid="old", *, tool=True, terminal=True, prompt_key=None, earlier_unknown=False):
     store = state.store
     store._exec("INSERT INTO router_bindings(id,device_id,org,route,node_id,boot_id,local_id,model,roles,status,created,sdk_alias,sdk_id,response) "
                 "VALUES (?,'owner','org','sub','node','boot',?,'model','[]','closed',0,?,?,?)",
                 (sid, "local-" + sid, "alias-" + sid, "native-local-" + sid, '{"sdkTools":{}}'))
     binding = store._one("SELECT * FROM router_bindings WHERE id=?", (sid,))
+    if earlier_unknown:
+        prior, _ = state.operations.begin(owner(state), binding, "POST", f"/v1/sessions/local-{sid}/prompt",
+                                          {"id": "prior-turn", "text": "old request"}, request_id="prior-turn", turn_id="prior-turn")
+        state.operations.unknown(prior["id"])
     prompt = {"id": "turn-" + sid, "text": "old work"}
+    prompt_key = prompt_key or "prompt-" + sid
     op, _ = state.operations.begin(owner(state), binding, "POST", "/v1/sessions/local-" + sid + "/prompt", prompt,
-                                   request_id="prompt-" + sid, turn_id=prompt["id"])
+                                   request_id=prompt_key, turn_id=prompt["id"])
     state.operations.complete(op["id"], httpx.Response(202, json={"turnId": prompt["id"], "seq": 0}))
-    operations = [{"kind": "prompt", "requestId": "prompt-" + sid, "turnId": prompt["id"], "bodySha256": body_sha256(prompt)}]
+    operations = [{"kind": "prompt", "requestId": prompt_key, "turnId": prompt["id"], "bodySha256": body_sha256(prompt)}]
     if tool:
         output = {"callId": "call-" + sid, "content": "counter=1"}
         command, _ = state.operations.begin(owner(state), binding, "POST", "/v1/sessions/local-" + sid + "/tool_result", output,
@@ -176,7 +185,8 @@ async def inventory(client, refs, version=1):
         "clientStoreEpoch": "client-store", "checkpointInventoryVersion": version, "sources": refs}, "inventory-" + str(version))
 
 
-async def case(client, inv, ref, operations, key="case", checkpoint=3, *, transport_goal=None):
+async def case(client, inv, ref, operations, key="case", checkpoint=3, *, transport_goal=None,
+               cancelled=False, closed_callback=False, observation=None):
     body = {"version": 1, "inventoryId": inv["inventoryId"], "sourceRef": ref["sourceRef"], "conversationId": "chat", "branchId": "branch",
             "sourceRunId": ref["sourceRunId"], "sourceCheckpointVersion": checkpoint,
             "source": {"gateRoot": "http://gate", "sessionId": ref["sessionId"], "historyAlias": "alias-" + ref["sessionId"], "routeId": "sub", "model": "model"},
@@ -184,6 +194,12 @@ async def case(client, inv, ref, operations, key="case", checkpoint=3, *, transp
             "permissions": {"allowedRecovery": ["read_receipt", "apply_saved_ack", "resolve_source_checkpoint", "resume_transport"], "businessReplayAllowed": False}}
     if transport_goal is not None:
         body["transportGoal"] = transport_goal
+    if cancelled:
+        body["control"] = {"cancelled": True}
+    if closed_callback:
+        body["permissions"]["allowedRecovery"].append("apply_closed_callback")
+    if observation is not None:
+        body["observation"] = observation
     return await post(client, "/harness/recovery/cases", body, key), body
 
 
@@ -261,6 +277,238 @@ async def test_stopped_turn_reconciles_unsent_durable_outputs(recovery_http, blo
     final = (await client.get(path)).json()
     assert final["next"]["businessDispatchAllowed"] is (blocker is None)
     assert not any(method == "POST" and path.endswith(("/prompt", "/tool_result")) for method, path, _ in nodes.calls)
+
+
+def stopped_callback_source(state, nodes, blocker=None, *, binding_status="closed"):
+    """An existing native history, a local effect claim and one real Stop receipt."""
+    ref, operations = source(state, nodes, tool=False, prompt_key="turn-old", earlier_unknown=blocker == "prior_unknown")
+    turn, call = operations[0]["turnId"], "child-call"
+    ref["sourceRunId"] = turn
+    ref["sourceRef"] = "local-checkpoint"
+    sid = ref["sessionId"]
+    if binding_status != "closed":
+        state.store._exec("UPDATE router_bindings SET status=? WHERE id=?", (binding_status, sid))
+    binding = state.store._one("SELECT * FROM router_bindings WHERE id=?", (sid,))
+    arguments = {"command": "existing fixture command"}
+    key = f"tool-result:{sid}:{call}"
+    operations.append({"kind": "tool_effect", "requestId": key, "turnId": turn, "callId": call,
+                       "bodySha256": body_sha256({"name": "run_console", "arguments": arguments}),
+                       "localState": "effect_unknown", "outputRef": f"local:{ref['sourceRef']}:{call}"})
+    nodes.turns[turn] = [
+        {"type": "session", "id": turn, "seq": 1, "sessionId": "native-local-old"},
+        {"type": "delta", "id": turn, "seq": 2, "text": "reading"},
+        {"type": "tool_call", "id": turn, "seq": 3, "name": "run_console", "input": arguments,
+         "callId": "another-call" if blocker == "journal_call" else call},
+        {"type": "result", "id": turn, "seq": 4, "ok": False, "code": "turn_interrupted"},
+    ]
+    if blocker == "journal_input":
+        nodes.turns[turn][2]["input"] = {"command": "different"}
+    if blocker == "wrong_turn":
+        nodes.turns[turn][2]["id"] = "another-turn"
+    if blocker == "wrong_terminal":
+        nodes.turns[turn][-1]["code"] = "provider_failed"
+    if blocker in ("last_event_ok", "last_event_unknown", "last_event_retry"):
+        nodes.turn_receipts[turn] = nodes.turns[turn][-1].copy()
+        key_value = {"last_event_ok": ("ok", True), "last_event_unknown": ("outcomeUnknown", True),
+                     "last_event_retry": ("willRetry", True)}
+        field, value = key_value[blocker]
+        nodes.turns[turn][-1][field] = value
+    if blocker == "same_call_other_turn":
+        # A session-wide Stop has no turn ID in its body. The second admitted turn
+        # reuses this particular call ID and is the true owner of the presented Stop.
+        second = "second-turn"
+        second_op, _ = state.operations.begin(owner(state), binding, "POST", "/v1/sessions/local-old/prompt",
+                                              {"id": second, "text": "later"}, request_id=second, turn_id=second)
+        state.operations.complete(second_op["id"], httpx.Response(202, json={"turnId": second, "seq": 0}))
+        nodes.turns[second] = [{**event, "id": second} for event in nodes.turns[turn]]
+    stop_key = "fb544539-4ce8-4291-bdd0-c1431048983c"
+    stop_binding = {**binding, "boot_id": "different-boot"} if blocker == "different_stop_boot" else binding
+    stop, _ = state.operations.begin(owner(state), stop_binding, "POST", "/v1/sessions/local-old/interrupt",
+                                     {}, request_id=stop_key)
+    closed = [] if blocker == "receipt_call" else [call]
+    stop_body = {"ok": True, "settled": blocker != "unsettled", "closedCalls": closed,
+                 "interrupted": True, "resultVersion": 1}
+    if blocker != "pending_stop":
+        state.operations.complete(stop["id"], httpx.Response(200, json=stop_body))
+    if blocker in ("accepted_result", "pending_result", "alternate_accepted", "already_answered",
+                   "anonymous_accept", "ambiguous_5xx"):
+        result_key = key if blocker in ("accepted_result", "pending_result") else "other-result-key"
+        result, _ = state.operations.begin(owner(state), binding, "POST", "/v1/sessions/local-old/tool_result",
+                                           {"callId": call, "content": "original result"}, request_id=result_key)
+        if blocker == "anonymous_accept":
+            state.operations.complete(result["id"], httpx.Response(200, json={"status": "accepted"}))
+        elif blocker == "ambiguous_5xx":
+            state.operations.complete(result["id"], httpx.Response(502, json={"error": {"code": "unexpected"}}))
+        elif blocker == "already_answered":
+            state.operations.complete(result["id"], httpx.Response(409, json={"callId": call, "status": "answered"}))
+        elif blocker != "pending_result":
+            state.operations.complete(result["id"], httpx.Response(200, json={"callId": call, "status": "accepted"}))
+    return ref, operations, stop_key, stop["id"]
+
+
+@pytest.mark.parametrize("last_applied_seq,binding_status", [(0, "closed"), (4, "closed"), (4, "ready")],
+                         ids=["terminal-sse-lost", "terminal-already-saved", "ready-binding"])
+async def test_closed_callback_recovers_same_native_history_after_three_unresolved_manifests(
+        recovery_http, last_applied_seq, binding_status):
+    client, state, nodes = recovery_http
+    ref, operations, stop_key, stop_id = stopped_callback_source(state, nodes, binding_status=binding_status)
+    turn = ref["sourceRunId"]
+    locally_saved = nodes.turns[turn][:last_applied_seq]
+    observation = {"turnId": turn, "lastAppliedSeq": last_applied_seq}
+    legacy = []
+    for version in (1, 2, 3):
+        inv = await inventory(client, [ref], version)
+        snapshot, _ = await case(client, inv, ref, operations, f"legacy-case-{version}", checkpoint=8,
+                                 cancelled=True, transport_goal="none", observation=observation)
+        legacy.append(snapshot["recoveryId"])
+        await post(client, f"/harness/recovery/inventories/{inv['inventoryId']}/seal", {"version": 1}, f"seal-{version}")
+        path = "/harness/recovery/cases/" + snapshot["recoveryId"]
+        plan = (await client.get(path)).json()
+        assert plan["operations"][-1]["outcome"] == "effect_unknown"
+        assert [a["kind"] for a in plan["actions"]] == ["resolve_source_checkpoint"]
+        if version <= 2:
+            await post(client, path + "/cancel", cas(plan), f"cancel-{version}")
+    inv = await inventory(client, [ref], 4)
+    effect = {**operations[1], "stopRequestId": stop_key}
+    snapshot, _ = await case(client, inv, ref, [operations[0], effect], "updated-client", checkpoint=8,
+                             transport_goal="none", cancelled=True, closed_callback=True, observation=observation)
+    await post(client, f"/harness/recovery/inventories/{inv['inventoryId']}/seal", {"version": 1}, "seal-4")
+    path = "/harness/recovery/cases/" + snapshot["recoveryId"]
+    plan = (await client.get(path)).json()
+    assert [o["outcome"] for o in plan["operations"]] == ["terminal_error", "delivery_closed"]
+    assert plan["next"]["businessDispatchAllowed"] is False
+    with pytest.raises(GateError):
+        admit(state, ref["sessionId"])
+    prompt = next(e["body"]["payload"] for e in plan["evidence"] if e["body"]["kind"] == "prompt")
+    terminal = nodes.turns[turn][-1]
+    assert prompt["seq"] == 4 and prompt["terminal"] == terminal
+    assert [e["seq"] for e in locally_saved + prompt["events"]] == [1, 2, 3, 4]
+    if last_applied_seq == 4:
+        assert prompt["events"] == []
+    fact = next(e for e in plan["evidence"] if e["body"]["kind"] == "tool_effect")
+    action = next(a for a in plan["actions"] if a["kind"] == "apply_closed_callback")
+    assert action["executor"] == "harness" and action["evidenceSha256"] == fact["evidenceSha256"]
+    assert fact["body"]["payload"] == {
+        "operation": effect, "sessionId": "old", "turnId": "turn-old", "callId": "child-call",
+        "deliveryState": "closed", "stopCommandId": stop_id, "toolCallSeq": 3, "terminalSeq": 4,
+        "terminal": prompt["terminal"],
+        "stopReceipt": {"state": "complete", "status": 200, "body": {
+            "ok": True, "settled": True, "closedCalls": ["child-call"], "interrupted": True, "resultVersion": 1}},
+    }
+    receipt = ack_body(plan, "one-local-commit")
+    ack = await client.post(path + "/ack", json=receipt)
+    assert ack.status_code == 200 and ack.json()["state"] == "client-applied", ack.text
+    replay = await client.post(path + "/ack", json=receipt)
+    assert replay.status_code == 200 and replay.json() == ack.json()
+    conflict = await client.post(path + "/ack", json={**receipt, "localCommitSha256": "e" * 64})
+    assert conflict.status_code == 409
+    assert (await client.get(path)).json()["next"]["businessDispatchAllowed"] is True
+    admit(state, ref["sessionId"])
+    for n, cid in enumerate(legacy):
+        sibling = state.store._one("SELECT resolved,cancelled FROM recovery_cases WHERE id=?", (cid,))
+        assert sibling == {"resolved": 1, "cancelled": int(n < 2)}
+    assert state.store._one("SELECT sdk_id,sdk_alias,status FROM router_bindings WHERE id='old'") == {
+        "sdk_id": "native-local-old", "sdk_alias": "alias-old", "status": binding_status}
+    assert len(state.store._all("SELECT id FROM router_operations")) == 2  # original prompt and Stop
+    assert all(method == "GET" for method, _, _ in nodes.calls)
+    assert nodes.journal_reads and all(node == "node" and boot == "boot" for node, _, boot in nodes.journal_reads)
+    assert not nodes.native_count
+
+
+@pytest.mark.parametrize("blocker", [
+    "opt_out", "not_cancelled", "no_stop_key", "wrong_key", "journal_call", "journal_input", "wrong_turn",
+    "wrong_terminal", "receipt_call", "unsettled", "pending_stop", "accepted_result", "pending_result", "alternate_accepted",
+    "already_answered", "same_call_other_turn", "anonymous_accept", "ambiguous_5xx",
+    "last_event_ok", "last_event_unknown", "last_event_retry",
+])
+async def test_closed_callback_requires_matching_stop_and_no_accepted_or_pending_result(recovery_http, blocker):
+    client, state, nodes = recovery_http
+    ref, operations, stop_key, _ = stopped_callback_source(state, nodes, blocker)
+    effect = operations[-1]
+    if blocker != "no_stop_key":
+        effect["stopRequestId"] = "wrong-key" if blocker == "wrong_key" else stop_key
+    inv = await inventory(client, [ref])
+    snapshot, _ = await case(client, inv, ref, operations, checkpoint=8, transport_goal="none",
+                             cancelled=blocker != "not_cancelled", closed_callback=blocker != "opt_out")
+    assert "apply_closed_callback" not in [a["kind"] for a in snapshot["actions"]]
+    assert snapshot["operations"][-1]["outcome"] == ("accepted" if blocker == "accepted_result" else "effect_unknown")
+    assert all(method == "GET" for method, _, _ in nodes.calls)
+
+
+async def test_closed_callback_late_ack_after_current_inventory_cancel_preserves_fence(recovery_http):
+    client, state, nodes = recovery_http
+    ref, operations, stop_key, _ = stopped_callback_source(state, nodes)
+    operations[-1]["stopRequestId"] = stop_key
+    inv = await inventory(client, [ref])
+    snapshot, _ = await case(client, inv, ref, operations, checkpoint=8, transport_goal="none",
+                             cancelled=True, closed_callback=True)
+    path = "/harness/recovery/cases/" + snapshot["recoveryId"]
+    await post(client, f"/harness/recovery/inventories/{inv['inventoryId']}/seal", {"version": 1}, "seal")
+    plan = (await client.get(path)).json()
+    assert plan["operations"][-1]["outcome"] == "delivery_closed"
+    receipt = ack_body(plan)
+    await post(client, path + "/cancel", cas(plan), "cancel")
+    ack = await client.post(path + "/ack", json=receipt)
+    assert ack.status_code == 200 and ack.json()["state"] == "historical-applied"
+    assert (await client.get(path)).json()["next"]["businessDispatchAllowed"] is False
+    with pytest.raises(GateError):
+        admit(state, ref["sessionId"])
+    assert all(method == "GET" for method, _, _ in nodes.calls)
+
+
+@pytest.mark.parametrize("blocker", ["different_stop_boot", "prior_unknown", "unrelated_busy"])
+async def test_ready_binding_closed_callback_requires_its_original_boot_and_unambiguous_session(recovery_http, blocker):
+    client, state, nodes = recovery_http
+    ref, operations, stop_key, _ = stopped_callback_source(state, nodes, blocker, binding_status="ready")
+    operations[-1]["stopRequestId"] = stop_key
+    if blocker == "unrelated_busy":
+        source(state, nodes, sid="another-session", tool=False, terminal=False)
+        state.store._exec("UPDATE router_bindings SET status='ready' WHERE id='another-session'")
+        nodes.native_busy = True
+        nodes.snapshots["node"]["activeTurns"] = 1
+    sql = "SELECT * FROM router_operations WHERE session_id='another-session' OR turn_id='prior-turn' ORDER BY id"
+    unrelated = state.store._all(sql)
+    inv = await inventory(client, [ref])
+    plan, _ = await case(client, inv, ref, operations, checkpoint=8, transport_goal="none",
+                         cancelled=True, closed_callback=True)
+    if blocker == "unrelated_busy":
+        assert len(unrelated) == 1 and unrelated[0]["finished"] == 0
+        assert plan["operations"][-1]["outcome"] == "delivery_closed"
+        await post(client, f"/harness/recovery/inventories/{inv['inventoryId']}/seal", {"version": 1}, "seal")
+        ack = await client.post(f"/harness/recovery/cases/{plan['recoveryId']}/ack", json=ack_body(plan))
+        assert ack.status_code == 200 and ack.json()["state"] == "client-applied"
+        admit(state, ref["sessionId"])
+    else:
+        assert plan["operations"][-1]["outcome"] == "effect_unknown"
+        assert "apply_closed_callback" not in [a["kind"] for a in plan["actions"]]
+        if blocker == "prior_unknown":
+            assert len(unrelated) == 1 and unrelated[0]["state"] == "unknown"
+    assert state.store._all(sql) == unrelated
+    assert nodes.journal_reads and all(node == "node" and boot == "boot" for node, _, boot in nodes.journal_reads)
+    assert all(method == "GET" and "/v1/sessions/local-another-session/" not in path for method, path, _ in nodes.calls)
+    assert not nodes.native_count
+
+
+async def test_closed_callback_cannot_retire_a_different_local_source(recovery_http):
+    client, state, nodes = recovery_http
+    ref, operations, stop_key, _ = stopped_callback_source(state, nodes)
+    inv = await inventory(client, [ref])
+    old, _ = await case(client, inv, ref, operations, checkpoint=8, transport_goal="none", cancelled=True)
+    await post(client, f"/harness/recovery/inventories/{inv['inventoryId']}/seal", {"version": 1}, "seal-1")
+    other = {**ref, "sourceRef": "another-local-checkpoint"}
+    fresh = await inventory(client, [other], 2)
+    effect = {**operations[-1], "outputRef": "local:another-local-checkpoint:child-call", "stopRequestId": stop_key}
+    new, _ = await case(client, fresh, other, [operations[0], effect], key="other-source", checkpoint=8,
+                        transport_goal="none", cancelled=True, closed_callback=True)
+    await post(client, f"/harness/recovery/inventories/{fresh['inventoryId']}/seal", {"version": 1}, "seal-2")
+    path = "/harness/recovery/cases/" + new["recoveryId"]
+    plan = (await client.get(path)).json()
+    assert plan["operations"][-1]["outcome"] == "delivery_closed"
+    ack = await client.post(path + "/ack", json=ack_body(plan))
+    assert ack.status_code == 200
+    assert state.store._one("SELECT resolved FROM recovery_cases WHERE id=?", (old["recoveryId"],)) == {"resolved": 0}
+    with pytest.raises(GateError):
+        admit(state, ref["sessionId"])
 
 
 async def test_exact_closed_terminal_ack_output_pagination_and_no_business_dispatch(recovery_http):
