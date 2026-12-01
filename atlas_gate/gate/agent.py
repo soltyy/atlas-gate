@@ -21,6 +21,7 @@ from .state import Device
 from .attachments import node_attachments, validate_prompt, validate_tool_result
 from .reasoning import model_policy, validate_new_prompt
 from .operations import body_sha256, legacy_tools_not_sent, tool_result_not_sent
+from .receipts import file_upload_path
 from .token_usage import accountable_terminal
 
 log = logging.getLogger("atlas_gate")
@@ -348,6 +349,19 @@ async def _bound_attachments(state, binding):
     return dict(caps, toolResultImages=False) if caps is not None else None
 
 
+def _file_command_missing(response, op):
+    if response.status_code != 404 or response.json() != {'detail': 'command_not_found'}:
+        return False
+    identity = tuple(response.headers.get(k) for k in ('X-Atlas-Journal-Read', 'X-Atlas-Node', 'X-Atlas-Boot'))
+    if identity == ('1', op['node_id'], op['boot_id']):
+        return True
+    # Older connectors do not relay journal attribution. Channel.request has
+    # matched the authenticated work completion to this node + GET + command.
+    # The fresh probe and boot-guarded POST still target the original instance.
+    return (identity == (None, None, None) and
+            response.extensions.get('atlas_connector_journal') == (op['node_id'], '/v1/commands/' + op['id']))
+
+
 async def _control_receipt(state, op):
     current = state.store._one("SELECT * FROM router_operations WHERE id=?", (op["id"],))
     pending_steer = current.get('steer') and json.loads(current['steer'])['state'] in ('accepted', 'unknown')
@@ -364,13 +378,14 @@ async def _control_receipt(state, op):
                 current['receiptState'] = saved.get('state', 'unknown') if isinstance(saved, dict) else 'malformed'
                 if current.get('steer') and isinstance(saved, dict) and saved.get('steer') is not None:
                     state.operations.observe_steer(op['id'], saved['steer'])
-                confirmed = completed_response(saved, op['id'])
+                confirmed = completed_response(saved, op['id'], require_id=file_upload_path(op['method'], op['path']))
                 if confirmed is not None:
                     state.operations.complete(op['id'], confirmed, steer_receipt=saved.get('steer'))
                     current = state.store._one('SELECT * FROM router_operations WHERE id=?', (op['id'],))
                 elif current['receiptState'] == 'complete':
                     current['receiptState'] = 'malformed'
-            elif response.status_code == 404:
+            elif response.status_code == 404 and (not file_upload_path(current['method'], current['path']) or
+                                                   _file_command_missing(response, current)):
                 current['receiptState'] = 'missing'
         except (GateError, ValueError, KeyError, TypeError):
             pass
@@ -598,7 +613,7 @@ def _tool_result_pending(op):
                      command_id=op["id"])
 
 
-async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_result_turn=None):
+async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_result_turn=None, file_upload=False):
     """Сверка ACK и повтор только с доказательством прежнего boot + durable dedup (#50/#60)."""
     import httpx
 
@@ -613,6 +628,8 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
             op = state.store._one("SELECT * FROM router_operations WHERE id=?", (op["id"],))
         not_sent = tool_result_not_sent(op)
         fresh = fresh and op["state"] == "prepared"
+        file_preflight = file_upload and op['file_preflight'] is not None
+        record_file_refusal = False
         if op["state"] == "complete" and not not_sent:
             if op.get('steer'):
                 op = await _control_receipt(state, op)
@@ -625,12 +642,14 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
                     saved = receipt.json()
                     if op.get('steer') and isinstance(saved, dict) and saved.get('steer') is not None:
                         state.operations.observe_steer(op['id'], saved['steer'])
-                    response = completed_response(saved, op['id'])
+                    response = completed_response(saved, op['id'], require_id=file_upload)
                     if response is not None:
                         state.operations.complete(op["id"], response, steer_receipt=saved.get('steer'))
                         return response
                     raise _tool_result_pending(op)
                 if receipt.status_code != 404:
+                    raise _tool_result_pending(op)
+                if file_upload and not _file_command_missing(receipt, op):
                     raise _tool_result_pending(op)
                 if (op.get('steer') or op['path'].endswith('/interrupt')
                         or (not_sent and tool_result_turn is None)):
@@ -656,10 +675,23 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
                 source = state.store._one('SELECT status FROM router_bindings WHERE id=?', (op['session_id'],))
                 if not source or source['status'] != 'ready':
                     raise _tool_result_pending(op)
+            if file_upload and not fresh:
+                if not state.operations.file_dispatch_guard(op, binding):
+                    raise _tool_result_pending(op)
+                op['file_preflight'] = None
+            # A preflight failure on a retry of an already ambiguous dispatch says
+            # nothing about the first attempt. Only an unbroken local refusal can be renewed.
+            record_file_refusal = file_upload and (fresh or file_preflight)
             response = await state.nodes.request(
                 binding["node_id"], op['method'], op["path"], content=raw, params=params,
                 expected_boot=op["boot_id"] or binding["boot_id"], request_id=op["id"], **extra)
         except GateError as failed:
+            if record_file_refusal and isinstance(failed, GateFreshNodeError):
+                refused = httpx.Response(503, json={'error': {'code': failed.code,
+                    'message': failed.message, 'deliveryState': 'not_sent'}})
+                if state.operations.file_dispatch_guard(op, binding, refusal=failed, response=refused) and not failed.retryable:
+                    return refused
+                raise _tool_result_pending(op) from failed
             if fresh and isinstance(failed, GateFreshNodeError):
                 # Nodes проверил identity/доступность ДО отправки. Это известный
                 # отказ доставки, в отличие от потерянного ответа принятой команды.
@@ -718,7 +750,8 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None):
     op = None
     if method != "GET":
         op, fresh = state.operations.begin(device, binding, method, _path(binding, suffix), json.loads(raw) if raw else {}, request_id, nodes=state.nodes)
-        response = await _deliver_operation(state, binding, op, fresh, raw, request.query_params)
+        response = await _deliver_operation(state, binding, op, fresh, raw, request.query_params,
+                                            file_upload=method == 'POST' and suffix == '/files' and bool(request_id))
         return _operation_response(response, op)
     context_order = time.time_ns()
     response = await state.nodes.request(binding["node_id"], method, _path(binding, suffix),

@@ -103,7 +103,12 @@ class Channel:
             row = self.store._one("SELECT state,status,response,response_headers FROM node_work WHERE id=?", (rid,))
             if row["state"] == "complete":
                 headers = {'content-type': 'application/json', **json.loads(row['response_headers'] or '{}')}
-                return httpx.Response(row["status"], content=row["response"], headers=headers, request=httpx.Request(method, "http://router" + path))
+                response = httpx.Response(row["status"], content=row["response"], headers=headers, request=httpx.Request(method, "http://router" + path))
+                if method == 'GET' and path.startswith('/v1/commands/'):
+                    # Completion is scoped to the freshly issued work id; complete()
+                    # authenticates its node. A relay HTTP header cannot set this flag.
+                    response.extensions['atlas_connector_journal'] = (node_id, path)
+                return response
             await asyncio.sleep(0.02)
         raise GateError(503, "command_outcome_unknown" if method != "GET" else "node_unavailable", "канал Router не подтвердил ответ")
 
