@@ -18,7 +18,7 @@ from typing import Literal
 from uuid import uuid4
 import httpx
 from pydantic import BaseModel, Field, model_validator
-from .errors import GateError, GateFreshNodeError
+from .errors import GateError, GateFreshNodeError, FileReadRestarted
 from .node_channel import ChannelClient
 from .upload_bandwidth import UploadBandwidth
 from .create_trace import CreateWireTrace, ingress_id
@@ -33,14 +33,27 @@ TURN_EVENTS = re.compile(r"/v1/sessions/[^/]+/turns/[^/]+/events")
 UPLOAD = re.compile(r"/v1/sessions/[^/]+/(?:documents|files|files/adaptive/[^/]+)")
 
 
+@dataclass
+class FileReadOrigin:
+    registration: Node
+    client: httpx.AsyncClient
+    probe: asyncio.Task | None = None
+    boot: str | None = None
+    reusable: bool = False
+    legacy_snapshot: dict | None = None
+
+    def invalidate(self):
+        self.reusable = False
+        self.legacy_snapshot = None
+
+
 @dataclass(frozen=True)
 class FileReadOwner:
     """One file listing and its optional session-metadata read on the same origin."""
     node_id: str
     local_id: str
     boot: str
-    client: httpx.AsyncClient
-    registration: Node
+    origin: FileReadOrigin
 
 
 def _http_cause(failed: httpx.HTTPError) -> str:
@@ -160,6 +173,8 @@ class Nodes:
                         headers={"X-Atlas-Token": token}, follow_redirects=False, trust_env=False,
                         verify=context, timeout=httpx.Timeout(70, connect=5),
                         limits=httpx.Limits(keepalive_expiry=3.0))
+        self._file_origins: dict[str, FileReadOrigin] = {}
+        self._file_probes: set[asyncio.Task] = set()
         self._probes: dict[str, asyncio.Task] = {}
         self.snapshots: dict[str, dict] = {}
         self.probe_errors: dict[str, str] = {}
@@ -178,7 +193,7 @@ class Nodes:
 
 
     async def close(self):
-        pending = list(self._probes.values())
+        pending = [*self._probes.values(), *self._file_probes]
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
@@ -248,6 +263,8 @@ class Nodes:
             self._probe_failures.pop(node_id, None)
             return None
         client = self.clients[node_id]
+        origin = self._file_origins.get(node_id)
+        previous_boot = origin.boot if origin is not None else None
         if self.config[node_id].transport == "connector" and time.monotonic() - getattr(client.channel, "last_poll", {}).get(node_id, 0) > 60:
             # Одобрение и первый poll могут прийти одновременно с созданием беседы.
             # Короткая grace-пауза не превращает список узлов в ожидание 70-секундной очереди.
@@ -288,6 +305,12 @@ class Nodes:
                 self._probe_failures.pop(node_id, None)
                 return None
             self.snapshots[node_id] = dict(info, observed=time.monotonic())
+            if (origin is not None and self._file_origins.get(node_id) is origin
+                    and origin.boot == previous_boot and origin.boot != info["bootId"]):
+                # Supersede an old pin; new requests still authenticate the new
+                # boot through /identity before it can be reused for catalogs.
+                origin.boot = info["bootId"]
+                origin.invalidate()
             self._probe_failures.pop(node_id, None)
             self.probe_errors.pop(node_id, None)
             if isinstance(info.get("quota"), dict):
@@ -328,7 +351,8 @@ class Nodes:
             headers["X-Atlas-Boot"] = expected_boot
         try:
             response = await client.request("GET", "/v1/node/identity", headers=headers)
-            if legacy_probe and response.status_code == 404 and response.json() == {"detail": "Not Found"}:
+            legacy = legacy_probe and response.status_code == 404 and response.json() == {"detail": "Not Found"}
+            if legacy:
                 # A pre-0.8.37 direct Router has only the original identity contract.
                 info = await self.probe(node_id)
                 boot = info["bootId"] if info else None
@@ -349,21 +373,60 @@ class Nodes:
                             node_id=node_id) from error
         if self.config.get(node_id) is None or not self.config[node_id].enabled or self.revoked(node_id):
             raise GateError(503, "node_unavailable", "Router не подключён", node_id=node_id)
+        return boot, not legacy
+
+    def _file_origin(self, node_id, node, client):
+        origin = self._file_origins.get(node_id)
+        if origin is None or origin.registration is not node or origin.client is not client:
+            origin = self._file_origins[node_id] = FileReadOrigin(node, client)
+        return origin
+
+    def forget_file_origin(self, node_id):
+        self._file_origins.pop(node_id, None)
+
+    def _check_file_origin(self, node_id, origin):
+        if (self._file_origins.get(node_id) is not origin or self.config.get(node_id) is not origin.registration
+                or self.clients.get(node_id) is not origin.client or not origin.registration.enabled or self.revoked(node_id)):
+            raise GateError(503, "node_unavailable", "Router изменён или отозван", node_id=node_id)
+
+    async def _refresh_file_origin(self, node_id, origin):
+        previous_boot = origin.boot
+        boot, reusable = await self._transport_identity(origin.client, node_id, None, legacy_probe=True)
+        self._check_file_origin(node_id, origin)
+        if origin.boot != previous_boot and origin.boot != boot:
+            raise GateError(409, "router_identity_mismatch", "Версия запуска Router изменилась во время сверки")
+        origin.boot, origin.reusable = boot, reusable
+        snapshot = self.snapshots.get(node_id)
+        origin.legacy_snapshot = snapshot if not reusable and snapshot and snapshot["bootId"] == boot else None
         return boot
+
+    def _file_probe_finished(self, task):
+        self._file_probes.discard(task)
+        if not task.cancelled():
+            task.exception()  # A disconnected GET may have been the last waiter.
 
     async def file_read_owner(self, node_id, local_id):
         node = self.config.get(node_id)
         if node is None or not node.enabled or self.revoked(node_id):
+            self.forget_file_origin(node_id)
             raise GateError(503, "node_unavailable", "Router не подключён", node_id=node_id)
         client = self.clients[node_id]
         if node.transport != "direct" or isinstance(client, ChannelClient):
             return None
-        snapshot = self.snapshots.get(node_id)
-        if snapshot and time.monotonic() - snapshot["observed"] <= 5:
-            boot = snapshot["bootId"]
-        else:
-            boot = await self._transport_identity(client, node_id, None, legacy_probe=True)
-        return FileReadOwner(node_id, local_id, boot, client, node)
+        origin = self._file_origin(node_id, node, client)
+        legacy = origin.legacy_snapshot
+        fresh_legacy = (legacy is not None and legacy is self.snapshots.get(node_id)
+                        and time.monotonic() - legacy["observed"] <= 5)
+        if not origin.reusable and not fresh_legacy:
+            # Cache only the boot pin from the dedicated identity contract.
+            # A legacy full probe keeps only its existing discovery freshness.
+            if origin.probe is None or origin.probe.done():
+                origin.probe = asyncio.create_task(self._refresh_file_origin(node_id, origin))
+                self._file_probes.add(origin.probe)
+                origin.probe.add_done_callback(self._file_probe_finished)
+            await asyncio.shield(origin.probe)
+            self._check_file_origin(node_id, origin)
+        return FileReadOwner(node_id, local_id, origin.boot, origin)
 
     async def request(self, node_id: str, method: str, path: str, *, content=b"", params=None,
                       expected_boot=None, request_id=None, tool_result_turn=None, idle_file_digest=None, file_read=None):
@@ -380,14 +443,14 @@ class Nodes:
                    and journal_path[:3] == ["", "v1", "commands"] and bool(journal_path[3]))
         info = self.snapshots.get(node_id)
         if file_read is not None:
+            self._check_file_origin(node_id, file_read.origin)
             prefix = "/v1/sessions/" + quote(file_read.local_id, safe="") + "/"
             if (not direct_http or method != "GET" or path not in (prefix + "files", prefix + "reconcile")
-                    or node_id != file_read.node_id or node is not file_read.registration
-                    or client is not file_read.client or expected_boot != file_read.boot):
+                    or node_id != file_read.node_id or expected_boot != file_read.boot or file_read.origin.boot != expected_boot):
                 raise GateError(409, "router_identity_mismatch", "Владелец чтения каталога изменился")
             info = {"bootId": file_read.boot}
         elif journal:
-            boot = await self._transport_identity(client, node_id, expected_boot, legacy_probe=True)
+            boot, _ = await self._transport_identity(client, node_id, expected_boot, legacy_probe=True)
             info = {"bootId": boot}
         elif not info or time.monotonic() - info["observed"] > 5:
             info = await self.probe(node_id)
@@ -472,6 +535,8 @@ class Nodes:
                 trace.finish(error=cancelled)
             raise
         except httpx.HTTPError as failed:
+            if file_read is not None:
+                file_read.origin.invalidate()
             if trace:
                 trace.finish(error=failed)
             correlation_id = trace.id if trace else uuid4().hex
@@ -484,9 +549,19 @@ class Nodes:
                             "ответ Router не получен; повтор на другом узле запрещён", node_id=node_id,
                             reason='transport_unavailable', phase='request', cause=cause,
                             correlationId=correlation_id) from failed
-        if file_read is not None and (self.config.get(node_id) is not node or not node.enabled
-                                      or self.clients.get(node_id) is not client or self.revoked(node_id)):
-            raise GateError(503, "node_unavailable", "Router изменён или отозван", node_id=node_id)
+        if file_read is not None:
+            self._check_file_origin(node_id, file_read.origin)
+            if file_read.origin.boot != file_read.boot:
+                raise FileReadRestarted(file_read)
+            if response.status_code in (401, 403, 409) or response.status_code >= 500:
+                file_read.origin.invalidate()
+            if response.status_code == 409:
+                try:
+                    detail = response.json()
+                except ValueError:
+                    detail = None
+                if detail == {"detail": "session_suspended: Router перезапущен"}:
+                    raise FileReadRestarted(file_read)
         if journal:
             if not node.enabled or self.revoked(node_id):
                 raise GateError(503, "node_unavailable", "Router не подключён", node_id=node_id)

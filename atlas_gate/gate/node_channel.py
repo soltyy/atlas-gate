@@ -232,7 +232,9 @@ async def approve(rid: str, request: Request):
 
 @router.post("/harness/admin/nodes/{node_id}/revoke", dependencies=admin)
 async def revoke(node_id: str, request: Request):
-    state(request).identity.revoke(node_id)
+    gate = state(request)
+    gate.identity.revoke(node_id)
+    gate.nodes.forget_file_origin(node_id)
     return {"ok": True}
 
 

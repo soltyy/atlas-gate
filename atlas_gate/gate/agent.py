@@ -14,7 +14,7 @@ from fastapi.responses import Response, JSONResponse
 from sse_starlette.sse import EventSourceResponse
 from ..schemas import CompactRequest, DocumentUploadRequest, PromptRequest, SessionCreated, SessionList, SteerRequest, ToolResultRequest, ToolsUpdate
 from .api import check_data_class, gate, org_of, ready_gate, require_device, router
-from .errors import GateError, GateFreshNodeError, STATUS_CODES
+from .errors import FileReadRestarted, GateError, GateFreshNodeError, STATUS_CODES
 from .schemas import GateAgentSessionCreate, PromptAdmissionResolve
 from ..sdk_tools import SdkTools, permitted
 from .state import Device
@@ -849,7 +849,7 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
         return response
 
 
-async def _delegate(request, device, sid, method, suffix, *, tool_result=None):
+async def _delegate(request, device, sid, method, suffix, *, tool_result=None, prior_file_owner=None):
     state = gate(request)
     media_read = method == 'GET' and (suffix == '/media' or suffix.startswith('/media/'))
     binding = state.routing.get(sid, device, include_closed=media_read)
@@ -859,6 +859,10 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None):
     read_options = {}
     if method == 'GET' and suffix == '/files' and hasattr(state.nodes, 'file_read_owner'):
         owner = await state.nodes.file_read_owner(binding['node_id'], binding['local_id'])
+        if prior_file_owner is not None:
+            if (owner is None or owner.origin is not prior_file_owner.origin or owner.boot == prior_file_owner.boot
+                    or owner.node_id != prior_file_owner.node_id or owner.local_id != prior_file_owner.local_id):
+                raise GateError(409, 'router_identity_mismatch', 'Новый запуск исходного Router не подтверждён')
         if owner is not None:
             read_options['file_read'] = owner
     if not media_read or binding['status'] == 'closed':
@@ -1421,7 +1425,17 @@ async def agent_adaptive_reply(sid: str, request_id: uuid.UUID, request: Request
 
 @router.get('/harness/agent/sessions/{sid}/files')
 async def agent_list_files(sid: str, request: Request, device: Device = Depends(require_device)):
-    return await _delegate(request, device, sid, 'GET', '/files')
+    state = gate(request)
+    source = state.routing.get(sid, device)
+    try:
+        return await _delegate(request, device, sid, 'GET', '/files')
+    except FileReadRestarted as interrupted:
+        current = state.routing.get(sid, device)
+        if any(current[k] != source[k] for k in ('node_id', 'local_id', 'sdk_id', 'sdk_alias')):
+            raise GateError(409, 'router_identity_mismatch', 'Исходная файловая сессия изменилась')
+        # One recovery of this read only. The renewed boot must prove the
+        # precise physical session and native SDK through recover_boot first.
+        return await _delegate(request, device, sid, 'GET', '/files', prior_file_owner=interrupted.owner)
 
 @router.delete('/harness/agent/sessions/{sid}/files/{file_id}')
 async def agent_delete_file(sid: str, file_id: str, request: Request, device: Device = Depends(require_device)):
