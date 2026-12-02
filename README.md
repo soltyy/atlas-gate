@@ -26,6 +26,7 @@ resume/tools/interrupt/compact/events идут на сохранённый node.
 - [Поставка Gate 0.4.7 и Router 0.8.4 на VDS](docs/RETRY60-DEPLOYMENT.md)
 - [Рекон и первичные источники](docs/RECON-STAGES.md)
 - [Установка, cohost, mTLS и NAT](docs/DEPLOYMENT.md)
+- [Прямой mTLS к Router, резерв через FI и раздельные соединения](deploy/direct-mtls/README.md)
 - [Оба продукта на новом сервере](docs/PARALLEL-DEPLOYMENT.md)
 - [Миграция и rollback](docs/MIGRATION.md)
 - [Один активный Gate / восстановление](docs/HA-ADR.md)

@@ -60,7 +60,8 @@ class GateState:
         s = self.settings
         self.store = Store(s.ATLAS_GATE_DB)
         self.channel = Channel(self.store)
-        self.nodes = Nodes(s.ATLAS_GATE_NODES_FILE, self.store, self.channel)
+        self.nodes = Nodes(s.ATLAS_GATE_NODES_FILE, self.store, self.channel,
+                           upload_bytes_per_second=s.ATLAS_GATE_UPLOAD_BYTES_PER_SECOND)
         self.routing = Routing(self.store, self.nodes)
         self.operations = Operations(self.store)
         from .question_answers import Answers
