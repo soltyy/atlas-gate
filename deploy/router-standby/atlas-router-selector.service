@@ -7,6 +7,14 @@ Type=exec
 DynamicUser=yes
 EnvironmentFile=/etc/atlas/router-standby/runtime.env
 EnvironmentFile=/var/lib/atlas-router-standby/verified-boots.env
+Environment=ROUTER_VERIFIED_PINS=/run/atlas-router-verified/verified-boots.env
+Environment=ROUTER_PIN_STATUS_SOCKET=/run/atlas-router-selector/pins.sock
+RuntimeDirectory=atlas-router-selector
+RuntimeDirectoryMode=0700
+StateDirectory=atlas-router-selector
+StateDirectoryMode=0700
+Environment=ROUTER_APPLIED_PIN_DIR=/var/lib/atlas-router-selector
+BindReadOnlyPaths=/var/lib/atlas-router-standby:/run/atlas-router-verified
 ExecStartPre=/usr/sbin/haproxy -c -f /usr/local/lib/atlas-router-standby/haproxy.cfg
 ExecStart=/usr/sbin/haproxy -db -f /usr/local/lib/atlas-router-standby/haproxy.cfg
 Restart=on-failure

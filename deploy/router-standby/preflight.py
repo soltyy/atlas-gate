@@ -1,6 +1,7 @@
 """Сверка прямого и резервного SSH-портов перед допуском резерва."""
 
 import argparse
+from contextlib import contextmanager
 import http.client
 import json
 import os
@@ -10,37 +11,51 @@ import sys
 import tempfile
 
 MAX_NODE_BYTES = 2048
+IDENTIFIER = re.compile(r"[a-zA-Z0-9_-]{1,128}")
+NAMES = ("CODEX", "CLAUDE")
 
 
-def node_boot(port, expected_id, token):
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("повторное поле в /v1/node/identity")
+    return fields
+
+
+def node_boot(port, expected_id, token, expected_boot=None):
     # Ограничение относится только к диагностическому GET на loopback.
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request("GET", "/v1/node/identity", headers={"X-Atlas-Token": token})
+        headers = {"X-Atlas-Token": token, "X-Atlas-Node": expected_id}
+        if expected_boot is not None:
+            headers["X-Atlas-Boot"] = expected_boot
+        conn.request("GET", "/v1/node/identity", headers=headers)
         response = conn.getresponse()
         if response.status != 200:
             raise ValueError(f"HTTP {response.status}")
         data = response.read(MAX_NODE_BYTES + 1)
         if len(data) > MAX_NODE_BYTES:
             raise ValueError("слишком большой ответ /v1/node/identity")
-        node = json.loads(data)
+        node = json.loads(data.decode("ascii"), object_pairs_hook=unique_fields)
         if (not isinstance(node, dict) or node.keys() != {"nodeId", "bootId", "protocolVersion"}
                 or node.get("nodeId") != expected_id
                 or type(node.get("protocolVersion")) is not int or node["protocolVersion"] != 1):
             raise ValueError("не совпали nodeId или protocolVersion")
         boot = node.get("bootId")
-        if not isinstance(boot, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", boot):
+        if not isinstance(boot, str) or not IDENTIFIER.fullmatch(boot):
             raise ValueError("неподдерживаемый bootId")
+        if expected_boot is not None and boot != expected_boot:
+            raise ValueError("bootId различается между путями или изменился при сверке")
         return boot
     finally:
         conn.close()
 
 
-def verify(env):
+def configured_nodes(env):
     used_ports = set()
     used_ids = set()
-    boots = {}
-    for name in ("CODEX", "CLAUDE"):
+    nodes = {}
+    for name in NAMES:
         ports = {}
         roles = ["DIRECT", "STANDBY", "LISTEN"]
         if env.get("ATLAS_FILE_LANES") == "1":
@@ -52,26 +67,67 @@ def verify(env):
             used_ports.add(port)
             ports[role] = port
         expected_id = env[f"{name}_NODE_ID"]
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", expected_id) or expected_id in used_ids:
+        if not IDENTIFIER.fullmatch(expected_id) or expected_id in used_ids:
             raise ValueError(f"недопустимый или повторный {name}_NODE_ID")
         used_ids.add(expected_id)
         token = env[f"{name}_CHECK_TOKEN"]
         if not token or any(not 33 <= ord(c) <= 126 for c in token):
             raise ValueError(f"некорректный {name}_CHECK_TOKEN")
 
-        # Вторая сверка direct обнаруживает перезапуск узла между запросами.
-        checks = ["DIRECT", "STANDBY"]
-        if "FILE_DIRECT" in ports:
-            checks.extend(("FILE_DIRECT", "FILE_STANDBY"))
-        for role in (*checks, "DIRECT"):
-            try:
-                boot = node_boot(ports[role], expected_id, token)
-            except (OSError, http.client.HTTPException, ValueError) as exc:
-                raise ValueError(f"{name} {role} ({ports[role]}): {exc}") from None
-            if name in boots and boots[name] != boot:
-                raise ValueError(f"{name}: bootId различается между путями или изменился при сверке")
-            boots[name] = boot
-    return boots
+        nodes[name] = (ports, expected_id, token)
+    return nodes
+
+
+def verify_node(name, node, saved_boot=None):
+    ports, expected_id, token = node
+    checks = ["DIRECT", "STANDBY"]
+    if "FILE_DIRECT" in ports:
+        checks.extend(("FILE_DIRECT", "FILE_STANDBY"))
+    candidate = None
+    for role in (*checks, "DIRECT"):
+        try:
+            candidate = node_boot(ports[role], expected_id, token, candidate)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            raise ValueError(f"{name} {role} ({ports[role]}): {exc}") from None
+        if candidate == saved_boot:
+            # The existing proof remains valid. No new pin is being admitted.
+            return candidate
+    return candidate
+
+
+def verify(env):
+    return {name: verify_node(name, node) for name, node in configured_nodes(env).items()}
+
+
+def pin_contents(boots):
+    return "".join(f"{name}_BOOT_ID={boots[name]}\n" for name in NAMES)
+
+
+def read_pins(path):
+    with path.open("rb") as f:
+        data = f.read(321)
+    fields = {}
+    for line in data.decode("ascii").splitlines():
+        match = re.fullmatch(r"(CODEX|CLAUDE)_BOOT_ID=([a-zA-Z0-9_-]{1,128})", line)
+        if not match or match[1] in fields:
+            raise ValueError("неверный файл закреплённых bootId")
+        fields[match[1]] = match[2]
+    if len(data) > 320 or fields.keys() != set(NAMES):
+        raise ValueError("неполный или слишком большой файл закреплённых bootId")
+    return fields
+
+
+@contextmanager
+def writer_lock(path):
+    # This is deployment code for systemd/Linux. Lock the stable directory,
+    # not verified-boots.env, whose inode changes with every atomic replace.
+    import fcntl
+    fd = os.open(path.parent / ".pins.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def save_pins(path, contents):
@@ -82,6 +138,9 @@ def save_pins(path, contents):
         try:
             pending.write(contents)
             pending.flush()
+            # The selector has a read-only mount of this directory. The file
+            # contains exactly two public identifiers; credentials live in /etc.
+            os.fchmod(pending.fileno(), 0o644)
             os.fsync(pending.fileno())
         except BaseException:
             pending.close()
@@ -99,18 +158,54 @@ def save_pins(path, contents):
         pending_path.unlink(missing_ok=True)
 
 
+def update_pins(env, path, *, reconcile):
+    nodes = configured_nodes(env)
+    with writer_lock(path):
+        try:
+            saved = read_pins(path)
+        except FileNotFoundError:
+            saved = None
+        except ValueError:
+            if reconcile:
+                raise
+            saved = None  # Manual enrol can replace invalid data after full verification.
+        if not reconcile or saved is None:
+            verified = {name: verify_node(name, node) for name, node in nodes.items()}
+            if saved != verified or path.stat().st_mode & 0o777 != 0o644:
+                save_pins(path, pin_contents(verified))
+            return
+
+        # Migrate the original owner-only file even when no boot has changed.
+        if path.stat().st_mode & 0o777 != 0o644:
+            save_pins(path, pin_contents(saved))
+        failures = []
+        for name, node in nodes.items():
+            try:
+                verified_boot = verify_node(name, node, saved[name])
+            except ValueError as exc:
+                failures.append(str(exc))
+                continue
+            if verified_boot != saved[name]:
+                saved[name] = verified_boot
+                save_pins(path, pin_contents(saved))
+                print(f"{name}: подтверждён bootId={verified_boot}", flush=True)
+        if failures:
+            raise ValueError("; ".join(failures))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--write-pins", type=Path,
-                        help="атомарно записать проверенные boot ID для следующего старта HAProxy")
-    parser.add_argument("--check-selector", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--write-pins", type=Path,
+                       help="зарегистрировать boot ID после полной проверки обоих узлов")
+    modes.add_argument("--reconcile-pins", type=Path,
+                       help="перепроверить текущие boot ID и обновить подтверждённые узлы")
+    modes.add_argument("--check-selector", action="store_true",
                         help="прочитать /v1/node/identity через селекторы и сравнить с сохранёнными boot ID")
     args = parser.parse_args()
-    if args.write_pins and args.check_selector:
-        parser.error("выберите запись boot ID или проверку селектора")
     try:
         if args.check_selector:
-            for name in ("CODEX", "CLAUDE"):
+            for name in NAMES:
                 roles = ("LISTEN", "FILE_LISTEN") if os.environ.get("ATLAS_FILE_LANES") == "1" else ("LISTEN",)
                 for role in roles:
                     boot = node_boot(int(os.environ[f"{name}_{role}_PORT"]),
@@ -118,12 +213,10 @@ if __name__ == "__main__":
                     if boot != os.environ[f"{name}_BOOT_ID"]:
                         raise ValueError(f"{name} {role}: селектор вернул другой bootId")
                     print(f"{name} {role}: HTTP 200, identity OK")
+        elif args.write_pins or args.reconcile_pins:
+            update_pins(os.environ, args.write_pins or args.reconcile_pins,
+                        reconcile=args.reconcile_pins is not None)
         else:
-            verified = verify(os.environ)
-            pins = "".join(f"{name}_BOOT_ID={boot}\n" for name, boot in verified.items())
-            if args.write_pins:
-                save_pins(args.write_pins, pins)
-            else:
-                sys.stdout.write(pins)
+            sys.stdout.write(pin_contents(verify(os.environ)))
     except (KeyError, OSError, http.client.HTTPException, ValueError) as error:
         sys.exit(f"Сверка не пройдена: {error}")

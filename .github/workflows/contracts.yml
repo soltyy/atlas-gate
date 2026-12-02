@@ -30,6 +30,8 @@ jobs:
           ' standby "$(id -un)"
       - name: Exercise metadata-only observation in an isolated network namespace
         run: sudo unshare --net -- /usr/bin/python3 -I deploy/session-observer/test_namespace.py
+      - name: Apply new boot pins with the installed systemd units and timer
+        run: sudo unshare --net -- /usr/bin/python3 -B tests/ops/router_pin_units.py
   linux:
     name: Gate core (Linux)
     runs-on: ubuntu-24.04

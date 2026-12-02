@@ -1,0 +1,18 @@
+[Unit]
+Description=Reconcile the verified boot of each Router
+After=network.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+User=atlas-router-standby-enrol
+StateDirectory=atlas-router-standby
+StateDirectoryMode=0755
+UMask=0077
+EnvironmentFile=/etc/atlas/router-standby/runtime.env
+EnvironmentFile=-/etc/atlas/router-standby/file-lanes.env
+ExecStart=/usr/bin/python3 -I /usr/local/lib/atlas-router-standby/preflight.py --reconcile-pins /var/lib/atlas-router-standby/verified-boots.env
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
