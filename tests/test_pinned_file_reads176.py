@@ -6,6 +6,7 @@ import json
 import httpx
 import pytest
 
+from atlas_gate.sdk_tools import SdkTools
 from .test_discovery import configured
 from .test_file_predispatch import BOOT, NODE, PATH, SID, URL, upload_case
 from .test_network_gate import network
@@ -115,8 +116,25 @@ async def test_steer_background_observation_preserves_unknown_and_explicit_recov
 
 @pytest.mark.parametrize('network', [None, 'direct_mtls'], indirect=True)
 async def test_real_router_files_without_sdk_probe_or_prompt(network, monkeypatch):
-    client, app, *_ = network
+    client, app, routers, *_ = network
     gate = app.state.gate
+    gate.orgs['test-org'].sdk_tools = SdkTools(files=True)
+    gate.nodes.config['b'].enabled = False
+    owner = routers[0].state
+
+    async def logged_in():
+        return {'loggedIn': True}
+
+    stub_open = owner.backend.open_session
+
+    async def open_session(*args, sdk_tools=None, **kwargs):
+        return await stub_open(*args, **kwargs)
+
+    monkeypatch.setattr(owner.backend, 'name', 'claude')
+    monkeypatch.setattr(owner.backend, 'open_session', open_session)
+    monkeypatch.setattr(owner.cli, 'auth_status', logged_in)
+    monkeypatch.setattr(owner.files, 'available', lambda: True)
+    await gate.nodes.probe('a')
     created = await client.post('/harness/agent/sessions', json={'model': 'stub-fast', 'sdkTools': {'files': True}})
     assert created.status_code == 200, created.text
     sid = created.json()['id']
