@@ -103,6 +103,7 @@ class GateState:
         from .context_windows import ContextWindows
         self.context_windows = ContextWindows(self)
         self.watchers: set[asyncio.Task] = set()
+        self.turn_feeds: dict = {}
         self._closed = False
         self.key = SigningKey.load_or_create(s.ATLAS_GATE_KEY_PATH)
         self.identity = NodeIdentity(self.store, self.nodes, s.ATLAS_GATE_NODE_PKI_DIR, "atlas-gate:" + self.key.kid)
