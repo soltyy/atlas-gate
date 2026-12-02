@@ -159,6 +159,7 @@ async def test_real_router_files_without_sdk_probe_or_prompt(network, monkeypatc
 
     monkeypatch.setattr(actual, 'request', record)
     gate.nodes.snapshots.pop(node, None)
+    gate.nodes.forget_file_origin(node)
     response = await client.get('/harness/agent/sessions/'+sid+'/files')
     assert response.status_code == 200 and response.json()['files'] == [], response.text
     physical = '/v1/sessions/' + binding['local_id']

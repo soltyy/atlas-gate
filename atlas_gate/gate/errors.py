@@ -33,6 +33,13 @@ class GateError(Exception):
         self.extra = extra
 
 
+class FileReadRestarted(GateError):
+    """The pinned Router explicitly rejected the boot on a read-only catalog request."""
+    def __init__(self, owner):
+        super().__init__(409, 'session_suspended', 'Версия запуска Router изменилась во время чтения')
+        self.owner = owner
+
+
 class GateFreshNodeError(GateError):
     """Internal provenance: Nodes rejected this exact request before client I/O.
 
