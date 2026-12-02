@@ -134,6 +134,35 @@ async def test_wait_for_first_page_consumes_the_same_journal_wait_budget(monkeyp
     assert result[1]["nextAfter"] == 1 and waits == [0]
 
 
+async def test_public_snapshot_is_current_and_long_poll_waits_for_next_publication(monkeypatch):
+    from atlas_gate.gate import agent
+    binding = {"id": "p", "local_id": "local", "node_id": "n", "boot_id": "b"}
+    device = SimpleNamespace(org="org", device_id="device")
+    nodes = SimpleNamespace(config={"n": SimpleNamespace(enabled=True)},
+                            snapshots={"n": {"bootId": "b"}}, revoked=lambda _: False)
+    feed = TurnFeed(nodes, "b")
+    state = SimpleNamespace(nodes=nodes, turn_feeds={feed_key(binding, "t", device): feed})
+    feed.publish(page(0, 3), 9)
+    reads = []
+
+    async def durable(_state, _binding, _turn, _device, after, wait, **kwargs):
+        reads.append((after, wait))
+        return None, page(after, 4)
+
+    monkeypatch.setattr(agent, "_follow_event_page", durable)
+    for after, wait in [(3, 0), (0, 1000)]:
+        _, doc = await agent._read_event_page(state, binding, "t", device, after, wait, verify_frontier=True)
+        assert doc["nextAfter"] == 4
+    _, checked = await agent._read_event_page(state, binding, "t", device, 3, 10, verify_frontier=True)
+    assert checked["nextAfter"] == 4  # lagged subscription was still quiet when the wait elapsed
+    live = asyncio.create_task(agent._read_event_page(state, binding, "t", device, 3, 1000, verify_frontier=True))
+    await asyncio.sleep(0)
+    assert not live.done()
+    feed.publish(page(3, 4), 5)
+    assert (await live)[1]["events"] == [{"seq": 4}]
+    assert reads == [(3, 0), (0, 0), (3, 0)]
+
+
 @pytest.mark.parametrize("disconnect", [False, True])
 @pytest.mark.parametrize("network", ["direct_mtls"], indirect=True)
 async def test_one_live_reader_per_turn_with_multiple_clients_and_optional_wire_loss(network, monkeypatch, disconnect):
@@ -198,10 +227,30 @@ async def test_one_live_reader_per_turn_with_multiple_clients_and_optional_wire_
             if calls:
                 break
         assert cursor and len(calls) == 1
-        readers = await asyncio.gather(*(client.get(url, params={"after": 0}) for _ in range(4)))
+        # Inspect the live wire while the first explicit snapshot GET is in
+        # flight. All four public readers must share that one authoritative GET.
+        started = len(wire)
+        snapshot_release = asyncio.Event()
+        original_request = events.request
+
+        async def hold_snapshot(*args, **kwargs):
+            await snapshot_release.wait()
+            return await original_request(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(events, "request", hold_snapshot)
+            clients = asyncio.gather(*(client.get(url, params={"after": 0}) for _ in range(4)))
+            feed = next(iter(state.turn_feeds.values()))
+            try:
+                while not any(r.readers == 4 for r in feed.pending_reads.values()):
+                    await asyncio.sleep(0)
+            finally:
+                snapshot_release.set()
+            readers = await clients
         assert all([e["seq"] for e in item.json()["events"]] == list(range(1, cursor + 1)) for item in readers)
         assert (await client.get(url, headers={"Authorization": "Bearer " + other["device_token"]})).status_code == 404
-        assert [line[2] for line in wire if line[:2] == ("GET", "events")] == ["text/event-stream"]
+        assert len([line for line in wire[started:] if line[:2] == ("GET", "events")]) == 1
+        assert len([line for line in wire if line == ("GET", "events", "text/event-stream")]) == 1
         if disconnect:
             assert tool_emitted.is_set()
             release.set()

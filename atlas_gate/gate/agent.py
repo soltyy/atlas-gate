@@ -242,19 +242,25 @@ def _feed_owner_available(state, feed, binding):
             and not (hasattr(nodes, "revoked") and nodes.revoked(node_id)))
 
 
-async def _read_event_page(state, binding, turn, device, after, wait=1000, *, retry_window=None):
+async def _read_event_page(state, binding, turn, device, after, wait=1000, *,
+                           retry_window=None, verify_frontier=False):
     feed = state.turn_feeds.get(feed_key(binding, turn, device))
     if feed is not None and _feed_owner_available(state, feed, binding):
         started = asyncio.get_running_loop().time()
-        doc = await feed.read(after, wait)
+        # A JSON snapshot must include a steer/tool result already committed
+        # at Router, even if its shared subscription has not caught up yet.
+        # A forward long-poll can await the next publication from that reader.
+        snapshot = verify_frontier and (
+            wait == 0 or feed.latest is not None and after < feed.latest["nextAfter"])
+        doc = None if snapshot else await feed.read(after, wait)
         if not _feed_owner_available(state, feed, binding):
             raise GateError(503, "node_unavailable", "Источник журнала сменился во время чтения")
-        if doc is not None:
+        if doc is not None and (not verify_frontier or doc["events"] or doc["done"]):
             return None, doc
         # A caller's wait interval covers both the live subscription and any
         # journal catch-up. Transport recovery keeps its existing retry policy.
         elapsed_ms = int((asyncio.get_running_loop().time() - started) * 1000)
-        remaining = max(0, wait - elapsed_ms)
+        remaining = 0 if snapshot else max(0, wait - elapsed_ms)
 
         async def read():
             return await _follow_event_page(state, binding, turn, device, after, remaining,
@@ -1211,7 +1217,7 @@ async def agent_events(sid: str, turn_id: str, request: Request, device: Device 
     except ValueError:
         raise GateError(422, "invalid_request", "after/wait должны быть неотрицательными числами")
     response, doc = await _read_event_page(state, binding, turn_id, device, after, min(wait, 30000),
-                                            retry_window=3)
+                                            retry_window=3, verify_frontier=True)
     return JSONResponse(doc) if doc is not None else _response(response)
 
 
