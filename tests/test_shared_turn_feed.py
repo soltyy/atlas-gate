@@ -67,15 +67,71 @@ async def test_cached_data_rechecks_route_after_wait(monkeypatch, change):
     else:
         state.nodes = SimpleNamespace(**vars(nodes))
     feed.publish(page(1, 2), 8)
-    assert await pending is guarded
+    with pytest.raises(GateError, match="Источник журнала сменился"):
+        await pending
 
 
 @pytest.mark.parametrize("bad", [
     dict(turnId="other"), dict(nextAfter=4), dict(events=[{"seq": 3}]), dict(done="false"),
+    dict(done=True, state="running"), dict(done=True, state="waiting_tool"),
 ])
 def test_sse_never_advances_on_wrong_owner_cursor_gap_or_malformed_page(bad):
     with pytest.raises(GateError, match="страницу"):
         stream_page("t", 0, "2", json.dumps(dict(page(0, 2), **bad)))
+
+
+@pytest.mark.parametrize("initial", [True, False])
+async def test_cold_and_evicted_page_singleflight_is_cursor_scoped_and_cancellation_local(monkeypatch, initial):
+    from atlas_gate.gate import agent
+    binding = {"id": "public", "local_id": "local", "node_id": "node", "boot_id": "boot"}
+    device = SimpleNamespace(org="org", device_id="device")
+    nodes = SimpleNamespace(config={"node": SimpleNamespace(enabled=True)},
+                            snapshots={"node": {"bootId": "boot"}}, revoked=lambda _: False)
+    feed = TurnFeed(nodes, "boot", budget=10)
+    state = SimpleNamespace(nodes=nodes, turn_feeds={feed_key(binding, "t", device): feed})
+    if not initial:
+        feed.publish(page(0, 2), 20)
+    entered, allow = asyncio.Event(), asyncio.Event()
+    reads = []
+
+    async def durable(_state, _binding, _turn, _device, cursor, _wait, **kwargs):
+        reads.append(cursor)
+        entered.set()
+        await allow.wait()
+        return "response", cursor
+
+    monkeypatch.setattr(agent, "_follow_event_page", durable)
+    clients = [asyncio.create_task(agent._read_event_page(state, binding, "t", device, 0, 0)) for _ in range(8)]
+    await entered.wait()
+    clients[0].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await clients[0]
+    other_cursor = asyncio.create_task(agent._read_event_page(state, binding, "t", device, 7, 0))
+    allow.set()
+    assert await other_cursor == ("response", 7)
+    assert await asyncio.gather(*clients[1:]) == [("response", 0)] * 7
+    assert reads == [0, 7] and not feed.pending_reads
+    assert await agent._read_event_page(state, binding, "t", device, 0, 0) == ("response", 0)
+    assert reads == [0, 7, 0]
+
+
+async def test_wait_for_first_page_consumes_the_same_journal_wait_budget(monkeypatch):
+    from atlas_gate.gate import agent
+    binding = {"id": "p", "local_id": "local", "node_id": "n", "boot_id": "b"}
+    device = SimpleNamespace(org="org", device_id="device")
+    nodes = SimpleNamespace(config={"n": SimpleNamespace(enabled=True)},
+                            snapshots={"n": {"bootId": "b"}}, revoked=lambda _: False)
+    feed = TurnFeed(nodes, "b")
+    state = SimpleNamespace(nodes=nodes, turn_feeds={feed_key(binding, "t", device): feed})
+    waits = []
+
+    async def durable(_state, _binding, _turn, _device, _after, wait, **kwargs):
+        waits.append(wait)
+        return None, page(0, 1)
+
+    monkeypatch.setattr(agent, "_follow_event_page", durable)
+    result = await agent._read_event_page(state, binding, "t", device, 0, 10)
+    assert result[1]["nextAfter"] == 1 and waits == [0]
 
 
 @pytest.mark.parametrize("disconnect", [False, True])

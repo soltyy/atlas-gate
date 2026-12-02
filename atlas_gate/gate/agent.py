@@ -245,9 +245,25 @@ def _feed_owner_available(state, feed, binding):
 async def _read_event_page(state, binding, turn, device, after, wait=1000, *, retry_window=None):
     feed = state.turn_feeds.get(feed_key(binding, turn, device))
     if feed is not None and _feed_owner_available(state, feed, binding):
+        started = asyncio.get_running_loop().time()
         doc = await feed.read(after, wait)
-        if doc is not None and _feed_owner_available(state, feed, binding):
+        if not _feed_owner_available(state, feed, binding):
+            raise GateError(503, "node_unavailable", "Источник журнала сменился во время чтения")
+        if doc is not None:
             return None, doc
+        # A caller's wait interval covers both the live subscription and any
+        # journal catch-up. Transport recovery keeps its existing retry policy.
+        elapsed_ms = int((asyncio.get_running_loop().time() - started) * 1000)
+        remaining = max(0, wait - elapsed_ms)
+
+        async def read():
+            return await _follow_event_page(state, binding, turn, device, after, remaining,
+                                            retry_window=retry_window)
+
+        result = await feed.read_journal((after, remaining, retry_window), read)
+        if not _feed_owner_available(state, feed, binding):
+            raise GateError(503, "node_unavailable", "Источник журнала сменился во время чтения")
+        return result
     # Historical reads, slow consumers outside the shared tail and recovery
     # after a process restart all use the same original Router journal cursor.
     return await _follow_event_page(state, binding, turn, device, after, wait, retry_window=retry_window)

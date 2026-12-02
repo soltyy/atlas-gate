@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import deque
+from dataclasses import dataclass
 from itertools import islice
 
 from .errors import GateError
@@ -12,6 +13,12 @@ from .errors import GateError
 def feed_key(binding, turn, device):
     return (device.org, device.device_id, binding["id"], binding["node_id"],
             binding["local_id"], turn)
+
+
+@dataclass
+class PageRead:
+    task: asyncio.Task
+    readers: int = 0
 
 
 class TurnFeed:
@@ -26,6 +33,24 @@ class TurnFeed:
         self.floor = 0
         self.unavailable = False
         self.changed = asyncio.Event()
+        self.pending_reads = {}
+
+    async def read_journal(self, key, read):
+        """Join only concurrent reads of this cursor/contract; keep no completed result."""
+        shared = self.pending_reads.get(key)
+        if shared is None or shared.task.done():
+            shared = self.pending_reads[key] = PageRead(asyncio.create_task(read()))
+        shared.readers += 1
+        try:
+            return await asyncio.shield(shared.task)
+        finally:
+            shared.readers -= 1
+            if not shared.readers:
+                if self.pending_reads.get(key) is shared:
+                    del self.pending_reads[key]
+                if not shared.task.done():
+                    shared.task.cancel()
+                await asyncio.gather(shared.task, return_exceptions=True)
 
     def notify(self):
         self.changed.set()
@@ -83,6 +108,7 @@ def stream_page(turn, after, event_id, payload):
         if (not isinstance(page, dict) or page.get("turnId") != turn
                 or not isinstance(page.get("events"), list) or type(page.get("done")) is not bool
                 or page.get("state") not in ("running", "waiting_tool", "done", "error", "interrupted")
+                or page["done"] and page["state"] in ("running", "waiting_tool")
                 or type(page.get("nextAfter")) is not int or str(page["nextAfter"]) != event_id):
             raise ValueError
         for event in page["events"]:

@@ -28,15 +28,20 @@ async def completed_closed(network, monkeypatch, count=2):
     r = await client.post(prefix+'/prompt?mode=async', json={'id': 'original', 'text': 'original'})
     assert r.status_code == 202, r.text
     original, after = [], 0
-    for _ in range(100):
-        r = await client.get(prefix+'/turns/original/events', params={'after': after, 'wait': 100})
-        assert r.status_code == 200, r.text
-        page = r.json(); original.extend(page['events']); after = page['nextAfter']
-        if page['done']:
-            break
-        await asyncio.sleep(0.01)
-    else:
-        raise AssertionError('original turn did not finish')
+    # A reader fast enough to observe each durable write may need one HTTP
+    # request per event. Completion is the observed terminal on this turn.
+    async with asyncio.timeout(30):
+        while True:
+            r = await client.get(prefix+'/turns/original/events', params={'after': after, 'wait': 100})
+            assert r.status_code == 200, r.text
+            page = r.json()
+            assert page['turnId'] == 'original'
+            assert [ev['seq'] for ev in page['events']] == list(range(after + 1, page['nextAfter'] + 1))
+            original.extend(page['events'])
+            after = page['nextAfter']
+            if page['done']:
+                break
+    assert len(original) == count + 2 and original[-1]['type'] == 'result'
     assert (await client.delete(prefix)).status_code == 200
     binding = app.state.gate.store._one('SELECT * FROM router_bindings WHERE id=?', (sid,))
     node = routers[0 if binding['node_id'] == 'a' else 1]
