@@ -10,6 +10,7 @@ import os
 import re
 import time
 import ssl
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, quote, unquote
@@ -19,6 +20,7 @@ import httpx
 from pydantic import BaseModel, Field, model_validator
 from .errors import GateError, GateFreshNodeError
 from .node_channel import ChannelClient
+from .upload_bandwidth import UploadBandwidth
 from .create_trace import CreateWireTrace, ingress_id
 
 
@@ -27,6 +29,8 @@ log = logging.getLogger("atlas_gate")
 # Frequency of rechecking a failed direct link. Only a new, valid /v1/node
 # response can allow dispatch, regardless of how much time has elapsed.
 PROBE_RECHECK_INTERVAL = 1.0
+TURN_EVENTS = re.compile(r"/v1/sessions/[^/]+/turns/[^/]+/events")
+UPLOAD = re.compile(r"/v1/sessions/[^/]+/(?:documents|files|files/adaptive/[^/]+)")
 
 
 def _http_cause(failed: httpx.HTTPError) -> str:
@@ -62,6 +66,7 @@ class Node(BaseModel):
     node_id: str = Field(min_length=1)
     url: str = ""
     file_url: str = ""
+    direct_lanes: bool = False
     token_env: str = ""
     transport: Literal["direct", "connector"] = "direct"
     orgs: list[str]
@@ -76,6 +81,8 @@ class Node(BaseModel):
 
     @model_validator(mode="after")
     def endpoint(self):
+        if self.direct_lanes and (self.transport != "direct" or not self.cert_file or not self.key_file):
+            raise ValueError("direct_lanes требует прямой HTTPS с клиентским сертификатом")
         if self.transport == "connector":
             if self.url or self.file_url or self.token_env or self.cert_file or self.key_file:
                 raise ValueError("connector не использует входящий endpoint/секрет Router")
@@ -106,7 +113,7 @@ class Node(BaseModel):
 
 
 class Nodes:
-    def __init__(self, path: str, store=None, channel=None, *, tokens=None):
+    def __init__(self, path: str, store=None, channel=None, *, tokens=None, upload_bytes_per_second=0):
         self.config_revision = hashlib.sha256(Path(path).read_bytes() if Path(path).is_file() else b"[]").hexdigest()
         raw = json.loads(Path(path).read_text(encoding="utf-8")) if Path(path).is_file() else []
         nodes = [Node.model_validate(n) for n in raw]
@@ -120,6 +127,8 @@ class Nodes:
         self.config = {n.node_id: n for n in nodes}
         self.clients = {}
         self.file_clients = {}
+        self.event_clients = {}
+        self.upload_bandwidth = UploadBandwidth(upload_bytes_per_second) if upload_bytes_per_second > 0 else None
         for n in nodes:
             if n.transport == 'connector':
                 if channel is None:
@@ -133,7 +142,9 @@ class Nodes:
             if n.cert_file:
                 context.load_cert_chain(n.cert_file, n.key_file)
             # Retire idle sockets before Router's 5 s keep-alive, allowing time for tunnel latency.
-            for url, pool in ((n.url, self.clients), (n.file_url, self.file_clients)):
+            file_url = n.file_url or (n.url if n.direct_lanes else "")
+            for url, pool in ((n.url, self.clients), (file_url, self.file_clients),
+                              (n.url if n.direct_lanes else "", self.event_clients)):
                 if url:
                     pool[n.node_id] = httpx.AsyncClient(base_url=url.rstrip("/"),
                         headers={"X-Atlas-Token": token}, follow_redirects=False, trust_env=False,
@@ -161,7 +172,34 @@ class Nodes:
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
-        await asyncio.gather(*(c.aclose() for c in (*self.clients.values(), *self.file_clients.values())))
+        pools = (self.clients, self.file_clients, self.event_clients)
+        await asyncio.gather(*(client.aclose() for pool in pools for client in pool.values()))
+
+    def supports_event_stream(self, node_id):
+        node = self.config.get(node_id)
+        return bool(node and node.enabled and node_id in self.event_clients and not self.revoked(node_id)
+                    and "turn_event_stream_v1" in self.snapshots.get(node_id, {}).get("capabilities", []))
+
+    @asynccontextmanager
+    async def event_stream(self, node_id, path, *, after, expected_boot):
+        if (not TURN_EVENTS.fullmatch(path) or not expected_boot or not self.supports_event_stream(node_id)
+                or self.snapshots[node_id]["bootId"] != expected_boot):
+            raise GateError(503, "node_unavailable", "Источник событий Router не подтверждён", node_id=node_id)
+        headers = {"Accept": "text/event-stream", "X-Atlas-Node": node_id, "X-Atlas-Boot": expected_boot}
+        client = self.event_clients[node_id]
+        # v1 sends transport heartbeats even when the SDK produces no events.
+        # Keep the existing HTTP read budget: a silent broken path should fall
+        # back to reading the journal. This never changes the turn's outcome.
+        try:
+            async with client.stream("GET", path, params={"after": after}, headers=headers) as response:
+                if response.status_code == 200 and (
+                    response.headers.get("X-Atlas-Node") != node_id
+                    or response.headers.get("X-Atlas-Boot") != expected_boot
+                ):
+                    raise GateError(409, "router_identity_mismatch", "Поток событий не подтвердил владельца", node_id=node_id)
+                yield response
+        except httpx.HTTPError as error:
+            raise GateError(503, "node_unavailable", "Прервано чтение событий Router", node_id=node_id) from error
 
     async def probe(self, node_id: str) -> dict | None:
         # Concurrent observers need the same fresh identity, not N serial SDK
@@ -335,8 +373,10 @@ class Nodes:
                                      method=method, path=path, reason='identity_unconfirmed',
                                      retryable=self.probe_retryable(node_id),
                                      diagnostics=failure.diagnostics() if failure else None)
-        if node.file_url and method == "POST" and re.fullmatch(
-                r"/v1/sessions/[^/]+/(?:documents|files|files/adaptive/[^/]+)", path):
+        upload = method == "POST" and UPLOAD.fullmatch(path)
+        if method == "GET" and TURN_EVENTS.fullmatch(path) and node_id in self.event_clients:
+            client = self.event_clients[node_id]
+        if node_id in self.file_clients and upload:
             if not expected_boot or info["bootId"] != expected_boot:
                 raise GateFreshNodeError("Основной канал не подтвердил boot привязанной сессии", node_id=node_id,
                                          method=method, path=path, reason="identity_unconfirmed")
@@ -379,6 +419,9 @@ class Nodes:
             headers["X-Atlas-Input-Recovery"] = "1"
         if request_id:
             headers["Idempotency-Key"] = request_id
+        if upload and node.direct_lanes and self.upload_bandwidth and content:
+            headers["Content-Length"] = str(len(content))
+            content = self.upload_bandwidth.stream(content)
         if tool_result_turn is not None:
             params = {"toolResultTurn": tool_result_turn}
         trace = CreateWireTrace() if direct_http and (method, path) == ("POST", "/v1/sessions") else None

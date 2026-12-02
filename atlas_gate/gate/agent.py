@@ -24,6 +24,7 @@ from .operations import body_sha256, legacy_tools_not_sent, tool_result_not_sent
 from .receipts import file_upload_path
 from . import idle_files
 from .token_usage import accountable_terminal
+from .turn_feed import TurnFeed, feed_key, stream_pages
 
 log = logging.getLogger("atlas_gate")
 
@@ -139,7 +140,11 @@ async def _events(state, binding, turn, device, after=0, wait=0):
             state.store._exec("UPDATE router_operations SET finished=1,accounted=1 WHERE session_id=? AND turn_id=?", (binding["id"], turn))
     if response.status_code >= 400:
         return response, None
-    doc = response.json()
+    doc = await _apply_event_page(state, binding, turn, device, response.json(), context_order)
+    return response, doc
+
+
+async def _apply_event_page(state, binding, turn, device, doc, context_order):
     for event in doc.get('events', []):
         state.operations.absorbed(binding, event)
     doc["events"] = [state.routing.translate(binding, ev) for ev in doc.get("events", [])]
@@ -161,10 +166,10 @@ async def _events(state, binding, turn, device, after=0, wait=0):
             op = state.store._one('SELECT created FROM router_operations WHERE session_id=? AND turn_id=?',(binding['id'],turn))
             if state.context_windows.observe(binding,event.get('context'),context_order,(op or {}).get('created',0)):
                 await state.publish_contexts()
-    return response, doc
+    return doc
 
 
-async def _follow_event_page(state, binding, turn, device, after, wait=1000, *, retry_window=None):
+async def _follow_event_page(state, binding, turn, device, after, wait=1000, *, retry_window=None, on_failure=None):
     """Retry the same journal read. JSON polling bounds recovery within one request."""
     delay = 0.25
     loop = asyncio.get_running_loop()
@@ -193,6 +198,8 @@ async def _follow_event_page(state, binding, turn, device, after, wait=1000, *, 
             failure = (response, doc)
             reason = f"HTTP {response.status_code}"
             correlation_id = '-'
+        if on_failure is not None:
+            on_failure()
         if delay == 0.25:
             log.warning("Чтение событий Router прервано: node=%s session=%s turn=%s after=%s reason=%s correlationId=%s",
                         binding["node_id"], binding.get("id"), turn, after, reason, correlation_id)
@@ -210,13 +217,102 @@ async def _follow_event_page(state, binding, turn, device, after, wait=1000, *, 
     return failure
 
 
+def _start_watch(state, binding, turn, device):
+    key = feed_key(binding, turn, device)
+    if key in state.turn_feeds:
+        return
+    feed = state.turn_feeds[key] = TurnFeed(state.nodes, binding["boot_id"])
+    task = asyncio.create_task(_watch(state, binding, turn, device))
+    state.watchers.add(task)
+
+    def finished(done):
+        state.watchers.discard(done)
+        state.turn_feeds.pop(key, None)
+        feed.suspend()
+
+    task.add_done_callback(finished)
+
+
+def _feed_owner_available(state, feed, binding):
+    node_id = binding["node_id"]
+    nodes = state.nodes
+    snapshot = nodes.snapshots.get(node_id) or {}
+    return (nodes is feed.source and snapshot.get("bootId") == feed.boot_id == binding["boot_id"]
+            and nodes.config.get(node_id) is not None and nodes.config[node_id].enabled
+            and not (hasattr(nodes, "revoked") and nodes.revoked(node_id)))
+
+
+async def _read_event_page(state, binding, turn, device, after, wait=1000, *,
+                           retry_window=None, verify_frontier=False):
+    feed = state.turn_feeds.get(feed_key(binding, turn, device))
+    if feed is not None and _feed_owner_available(state, feed, binding):
+        started = asyncio.get_running_loop().time()
+        # A JSON snapshot must include a steer/tool result already committed
+        # at Router, even if its shared subscription has not caught up yet.
+        # A forward long-poll can await the next publication from that reader.
+        snapshot = verify_frontier and (
+            wait == 0 or feed.latest is not None and after < feed.latest["nextAfter"])
+        doc = None if snapshot else await feed.read(after, wait)
+        if not _feed_owner_available(state, feed, binding):
+            raise GateError(503, "node_unavailable", "Источник журнала сменился во время чтения")
+        if doc is not None and (not verify_frontier or doc["events"] or doc["done"]):
+            return None, doc
+        # A caller's wait interval covers both the live subscription and any
+        # journal catch-up. Transport recovery keeps its existing retry policy.
+        elapsed_ms = int((asyncio.get_running_loop().time() - started) * 1000)
+        remaining = 0 if snapshot else max(0, wait - elapsed_ms)
+
+        async def read():
+            return await _follow_event_page(state, binding, turn, device, after, remaining,
+                                            retry_window=retry_window)
+
+        result = await feed.read_journal((after, remaining, retry_window), read)
+        if not _feed_owner_available(state, feed, binding):
+            raise GateError(503, "node_unavailable", "Источник журнала сменился во время чтения")
+        return result
+    # Historical reads, slow consumers outside the shared tail and recovery
+    # after a process restart all use the same original Router journal cursor.
+    return await _follow_event_page(state, binding, turn, device, after, wait, retry_window=retry_window)
+
+
 async def _watch(state, binding, turn, device):
+    feed = state.turn_feeds[feed_key(binding, turn, device)]
     after = 0
+    nodes = state.nodes
     try:
-        for _ in range(3600):
-            _, doc = await _follow_event_page(state, binding, turn, device, after)
+        if hasattr(nodes, "supports_event_stream") and nodes.supports_event_stream(binding["node_id"]):
+            try:
+                binding = await state.routing.recover_boot(binding)
+                if binding["boot_id"] != feed.boot_id:
+                    return  # reconciler will start the reader on the verified binding
+                path = _path(binding, f"/turns/{quote(turn, safe='')}/events")
+                async with nodes.event_stream(binding["node_id"], path, after=after,
+                                              expected_boot=binding["boot_id"]) as response:
+                    if (response.status_code == 200 and
+                            response.headers.get("content-type", "").split(";")[0] == "text/event-stream"):
+                        async for page, size in stream_pages(response, turn, after):
+                            if not _feed_owner_available(state, feed, binding):
+                                break
+                            page = await _apply_event_page(state, binding, turn, device, page, time.time_ns())
+                            feed.publish(page, size)
+                            after = page["nextAfter"]
+                            if page["done"]:
+                                return
+            except GateError as failed:
+                if failed.code not in ("node_unavailable", "node_protocol_error"):
+                    raise
+                # Resume a read, never the prompt or a tool command. The paged
+                # request rechecks identity and handles expired journals/receipts.
+                log.info("Подписка Router перешла на чтение журнала: node=%s turn=%s code=%s",
+                         binding["node_id"], turn, failed.code)
+        while True:
+            response, doc = await _follow_event_page(state, binding, turn, device, after,
+                                                     on_failure=feed.suspend)
             if doc is None:
                 return
+            if not _feed_owner_available(state, feed, binding):
+                return
+            feed.publish(doc, len(response.content))
             after = doc.get("nextAfter", after)
             if doc.get("done"):
                 return
@@ -311,9 +407,8 @@ async def agent_prompt(sid: str, body: PromptRequest, request: Request, device: 
                                        body.model_dump_json().encode(), {"mode": "async"})
     if response.status_code >= 400:
         return _operation_response(response, operation)
-    task = asyncio.create_task(_watch(state, binding, body.id, device))
-    state.watchers.add(task)
-    task.add_done_callback(state.watchers.discard)
+    if not operation.get("accounted"):
+        _start_watch(state, binding, body.id, device)
     if mode == "async":
         return _operation_response(response, operation)
 
@@ -321,7 +416,7 @@ async def agent_prompt(sid: str, body: PromptRequest, request: Request, device: 
         after = 0
         try:
             while True:
-                _, doc = await _follow_event_page(state, binding, body.id, device, after)
+                _, doc = await _read_event_page(state, binding, body.id, device, after)
                 if doc is None:
                     yield {"data": json.dumps({"type": "error", "id": body.id, "kind": "session_suspended", "message": "события Router недоступны"})}
                     return
@@ -1121,8 +1216,8 @@ async def agent_events(sid: str, turn_id: str, request: Request, device: Device 
             raise ValueError
     except ValueError:
         raise GateError(422, "invalid_request", "after/wait должны быть неотрицательными числами")
-    response, doc = await _follow_event_page(state, binding, turn_id, device, after, min(wait, 30000),
-                                            retry_window=3)
+    response, doc = await _read_event_page(state, binding, turn_id, device, after, min(wait, 30000),
+                                            retry_window=3, verify_frontier=True)
     return JSONResponse(doc) if doc is not None else _response(response)
 
 

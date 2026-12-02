@@ -80,10 +80,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     task = asyncio.create_task(first_reload(), name="atlas-gate-reload")
     state.context_task = asyncio.create_task(state.context_windows.run(), name="atlas-context-sync")
     async def recovery():
-        from .agent import _watch
+        from .agent import _start_watch
         from .idle_files import reconcile_revocations
         await state.ready.wait()
-        watched = set()
         synchronized = 0
         while True:
             await state.routing.reconcile()
@@ -95,19 +94,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             rows = state.store._all("SELECT o.*, b.id binding_id FROM router_operations o JOIN router_bindings b ON b.id=o.session_id LEFT JOIN router_usage_receipts r ON r.session_id=o.session_id AND r.turn_id=o.turn_id WHERE o.state='complete' AND o.status<400 AND o.turn_id IS NOT NULL AND o.accounted=0 AND r.turn_id IS NULL")
             from .state import Device
             for row in rows:
-                key = (row["session_id"], row["turn_id"])
-                if key in watched:
-                    continue
                 binding = state.store._one("SELECT * FROM router_bindings WHERE id=?", (row["session_id"],))
                 dev = state.store.device(row["device_id"])
                 if not binding or not dev:
                     continue
                 device = Device(dev["device_id"], dev["org"], dev["user_id"], dev["user_email"], dev["user_name"], dev)
-                watched.add(key)
-                watcher = asyncio.create_task(_watch(state, binding, row["turn_id"], device))
-                state.watchers.add(watcher)
-                watcher.add_done_callback(state.watchers.discard)
-                watcher.add_done_callback(lambda done, key=key: watched.discard(key))
+                _start_watch(state, binding, row["turn_id"], device)
             await asyncio.sleep(2)
     recovery_task = asyncio.create_task(recovery(), name="atlas-gate-recovery")
     state.recovery_task = recovery_task

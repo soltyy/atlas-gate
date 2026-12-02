@@ -60,7 +60,8 @@ class GateState:
         s = self.settings
         self.store = Store(s.ATLAS_GATE_DB)
         self.channel = Channel(self.store)
-        self.nodes = Nodes(s.ATLAS_GATE_NODES_FILE, self.store, self.channel)
+        self.nodes = Nodes(s.ATLAS_GATE_NODES_FILE, self.store, self.channel,
+                           upload_bytes_per_second=s.ATLAS_GATE_UPLOAD_BYTES_PER_SECOND)
         self.routing = Routing(self.store, self.nodes)
         self.operations = Operations(self.store)
         from .question_answers import Answers
@@ -103,6 +104,7 @@ class GateState:
         from .context_windows import ContextWindows
         self.context_windows = ContextWindows(self)
         self.watchers: set[asyncio.Task] = set()
+        self.turn_feeds: dict = {}
         self._closed = False
         self.key = SigningKey.load_or_create(s.ATLAS_GATE_KEY_PATH)
         self.identity = NodeIdentity(self.store, self.nodes, s.ATLAS_GATE_NODE_PKI_DIR, "atlas-gate:" + self.key.kid)

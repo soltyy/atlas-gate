@@ -50,6 +50,10 @@ async def network(tmp_path, monkeypatch, request):
     from atlas_router.settings import Settings as RouterSettings
     nodes = []
     apps = []
+    server_tls, client_tls = {}, {}
+    if getattr(request, "param", None) == "direct_mtls":
+        from .direct_mtls_pki import credentials
+        server_tls, client_tls = credentials(tmp_path / "transport-pki")
     async with contextlib.AsyncExitStack() as stack:
         for name in ("a", "b"):
             app = router_app(RouterSettings(_env_file=None, ATLAS_BACKEND="stub", ATLAS_GATE_ENABLED=False,
@@ -57,8 +61,8 @@ async def network(tmp_path, monkeypatch, request):
                              ATLAS_TRUST_LOCAL=False, ATLAS_TOKEN="test-router", ATLAS_NODE_ID=name, ATLAS_NODE_CAPACITY=4,
                              ATLAS_NODE_DB=str(tmp_path / (name + "-node.db"))))
             apps.append(app)
-            url = await stack.enter_async_context(serve(app))
-            nodes.append({"node_id": name, "url": url, "token_env": "NODE_TOKEN", "orgs": ["test-org"], "routes": ["claude-sub"], "account_group": name})
+            url = await stack.enter_async_context(serve(app, **server_tls))
+            nodes.append({"node_id": name, "url": url, "token_env": "NODE_TOKEN", "orgs": ["test-org"], "routes": ["claude-sub"], "account_group": name, **client_tls})
             if getattr(request, "param", None) == "file_url":
                 # Independent TCP listener, same running Router instance and journal.
                 nodes[-1]["file_url"] = await stack.enter_async_context(serve(app, lifespan="off"))
@@ -70,6 +74,8 @@ async def network(tmp_path, monkeypatch, request):
             ATLAS_GATE_KEYRING_SECRET="test-secret", ATLAS_GATE_ORGS_DIR=str(tmp_path / "orgs"),
             ATLAS_GATE_KEYS_FILE=str(tmp_path / "no-keys"), ATLAS_GATE_NODES_FILE=str(file), ATLAS_GATE_AGENT_SESSIONS_PER_DEVICE=10)
         settings.ATLAS_GATE_NODE_PKI_DIR = str(tmp_path / "pki")
+        if client_tls:
+            settings.ATLAS_GATE_UPLOAD_BYTES_PER_SECOND = 128 * 1024
         gate_app = create_app(settings)
         url = await stack.enter_async_context(serve(gate_app))
         client = await stack.enter_async_context(httpx.AsyncClient(base_url=url, timeout=30))
