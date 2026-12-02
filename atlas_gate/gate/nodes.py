@@ -40,6 +40,11 @@ class FileReadOrigin:
     probe: asyncio.Task | None = None
     boot: str | None = None
     reusable: bool = False
+    legacy_snapshot: dict | None = None
+
+    def invalidate(self):
+        self.reusable = False
+        self.legacy_snapshot = None
 
 
 @dataclass(frozen=True)
@@ -304,7 +309,8 @@ class Nodes:
                     and origin.boot == previous_boot and origin.boot != info["bootId"]):
                 # Supersede an old pin; new requests still authenticate the new
                 # boot through /identity before it can be reused for catalogs.
-                origin.boot, origin.reusable = info["bootId"], False
+                origin.boot = info["bootId"]
+                origin.invalidate()
             self._probe_failures.pop(node_id, None)
             self.probe_errors.pop(node_id, None)
             if isinstance(info.get("quota"), dict):
@@ -390,6 +396,8 @@ class Nodes:
         if origin.boot != previous_boot and origin.boot != boot:
             raise GateError(409, "router_identity_mismatch", "Версия запуска Router изменилась во время сверки")
         origin.boot, origin.reusable = boot, reusable
+        snapshot = self.snapshots.get(node_id)
+        origin.legacy_snapshot = snapshot if not reusable and snapshot and snapshot["bootId"] == boot else None
         return boot
 
     def _file_probe_finished(self, task):
@@ -406,9 +414,12 @@ class Nodes:
         if node.transport != "direct" or isinstance(client, ChannelClient):
             return None
         origin = self._file_origin(node_id, node, client)
-        if not origin.reusable:
+        legacy = origin.legacy_snapshot
+        fresh_legacy = (legacy is not None and legacy is self.snapshots.get(node_id)
+                        and time.monotonic() - legacy["observed"] <= 5)
+        if not origin.reusable and not fresh_legacy:
             # Cache only the boot pin from the dedicated identity contract.
-            # A legacy discovery response covers this observation only.
+            # A legacy full probe keeps only its existing discovery freshness.
             if origin.probe is None or origin.probe.done():
                 origin.probe = asyncio.create_task(self._refresh_file_origin(node_id, origin))
                 self._file_probes.add(origin.probe)
@@ -525,7 +536,7 @@ class Nodes:
             raise
         except httpx.HTTPError as failed:
             if file_read is not None:
-                file_read.origin.reusable = False
+                file_read.origin.invalidate()
             if trace:
                 trace.finish(error=failed)
             correlation_id = trace.id if trace else uuid4().hex
@@ -543,7 +554,7 @@ class Nodes:
             if file_read.origin.boot != file_read.boot:
                 raise FileReadRestarted(file_read)
             if response.status_code in (401, 403, 409) or response.status_code >= 500:
-                file_read.origin.reusable = False
+                file_read.origin.invalidate()
             if response.status_code == 409:
                 try:
                     detail = response.json()

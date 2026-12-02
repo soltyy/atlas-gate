@@ -107,3 +107,34 @@ async def test_exact_boot_refusal_recovers_once_with_original_native_owner(uploa
             assert [x[1] for x in calls]==['/v1/node/identity',PATH]
     saved = gate.store._one('SELECT boot_id,sdk_id FROM router_bindings WHERE id=?',(SID,))
     assert saved == {'boot_id':'new-boot' if obstacle == 'restart' else BOOT,'sdk_id':'original-native'}
+
+
+async def test_legacy_router_keeps_only_original_discovery_freshness(upload_case, monkeypatch):
+    client, gate, peer, _ = upload_case
+    peer.sdk_status = 200
+    paths = []
+
+    async def router(request):
+        path = request.url.path
+        paths.append(path)
+        assert request.method == 'GET'
+        if path == '/v1/node/identity':
+            return httpx.Response(404, json={'detail': 'Not Found'})
+        if path == '/v1/node':
+            return peer.handle(request)
+        assert path == PATH and request.headers['X-Atlas-Boot'] == BOOT
+        return httpx.Response(200, json={'files': []})
+
+    async with httpx.AsyncClient(base_url='http://127.0.0.1:1', transport=httpx.MockTransport(router)) as upstream:
+        monkeypatch.setitem(gate.nodes.clients, NODE, upstream)
+        assert (await client.get(URL+'/files')).status_code == 200
+        assert paths == ['/v1/node/identity', '/v1/node', PATH]
+        paths.clear()
+        source = gate.nodes.snapshots[NODE]
+        observed = source['observed']
+        assert (await client.get(URL+'/files')).status_code == 200
+        assert paths == [PATH] and source['observed'] == observed
+        paths.clear()
+        source['observed'] = 0
+        assert (await client.get(URL+'/files')).status_code == 200
+        assert paths == ['/v1/node/identity', '/v1/node', PATH]
