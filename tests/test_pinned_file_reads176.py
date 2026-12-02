@@ -12,7 +12,8 @@ from .test_file_predispatch import BOOT, NODE, PATH, SID, URL, upload_case
 from .test_network_gate import network
 
 
-@pytest.mark.parametrize('obstacle', ['none', 'foreign_node', 'foreign_history', 'revoked', 'replaced', 'closed'])
+@pytest.mark.parametrize('obstacle', ['none', 'foreign_node', 'foreign_history', 'revoked', 'replaced', 'closed',
+                                     'new_native', 'forgot_native', 'same_native'])
 async def test_file_list_validates_pinned_owner_while_sdk_is_blocked(upload_case, monkeypatch, obstacle):
     client, gate, peer, _ = upload_case
     nodes = gate.nodes
@@ -21,6 +22,8 @@ async def test_file_list_validates_pinned_owner_while_sdk_is_blocked(upload_case
     revoked = False
     proof = dict(version=1, sessionId='local', logicalSdkSessionId='native',
                  generation=1, state='protected', actionsReplayed=False)
+    if obstacle == 'forgot_native':
+        gate.store._exec("UPDATE router_bindings SET sdk_id='native' WHERE id=?", (SID,))
     if obstacle == 'foreign_history':
         gate.store._exec("UPDATE router_bindings SET sdk_id='original-native' WHERE id=?", (SID,))
 
@@ -40,10 +43,15 @@ async def test_file_list_validates_pinned_owner_while_sdk_is_blocked(upload_case
             nodes.snapshots.pop(NODE, None)  # cache expires between catalog and its mandatory metadata read
             if obstacle == 'revoked':
                 revoked = True
+            if obstacle == 'forgot_native':
+                gate.store._exec("UPDATE router_bindings SET sdk_id=NULL WHERE id=?", (SID,))
             if obstacle == 'replaced':
                 nodes.config[NODE] = nodes.config[NODE].model_copy()
             return httpx.Response(200, json={'files': [], 'inputRecovery': proof})
         assert path == '/v1/sessions/local/reconcile'
+        if obstacle in ('new_native', 'same_native'):
+            sdk = 'other-native' if obstacle == 'new_native' else 'native'
+            gate.store._exec("UPDATE router_bindings SET sdk_id=? WHERE id=?", (sdk, SID))
         if obstacle == 'closed':
             gate.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (SID,))
         return httpx.Response(200, json=dict(id='local', nodeId=NODE, sdkSessionId='native',
@@ -53,7 +61,7 @@ async def test_file_list_validates_pinned_owner_while_sdk_is_blocked(upload_case
     async with httpx.AsyncClient(base_url='http://127.0.0.1:1', transport=httpx.MockTransport(router)) as transport:
         monkeypatch.setitem(nodes.clients, NODE, transport)
         response = await asyncio.wait_for(client.get(URL + '/files'), 2)
-    if obstacle == 'none':
+    if obstacle in ('none', 'same_native'):
         assert response.status_code == 200 and response.json()['inputRecovery']['sessionId'] == SID
         assert observed == ['/v1/node/identity', PATH, '/v1/sessions/local/reconcile']
     else:

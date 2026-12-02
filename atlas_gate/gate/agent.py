@@ -916,7 +916,8 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None):
             sdk_id = metadata.get('sdkSessionId')
         if read_options:
             current = state.routing.get(sid, device)
-            if any(current[k] != binding[k] for k in ('node_id', 'local_id', 'boot_id', 'sdk_alias')):
+            if (any(current[k] != binding[k] for k in ('node_id', 'local_id', 'boot_id', 'sdk_alias'))
+                    or current['sdk_id'] != binding['sdk_id'] and current['sdk_id'] != sdk_id):
                 raise GateError(409, 'router_identity_mismatch', 'Привязка каталога изменилась во время чтения')
         validate(proof, binding['local_id'], sdk_id)
         if proof is not None:
