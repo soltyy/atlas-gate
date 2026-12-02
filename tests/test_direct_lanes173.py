@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import ssl
 import time
 
@@ -8,10 +9,13 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from atlas_gate.gate.nodes import Node
+from atlas_gate.gate.errors import GateError
+from atlas_gate.gate.nodes import Node, Nodes
 from atlas_gate.gate.upload_bandwidth import UploadBandwidth
 from atlas_gate.sdk_tools import SdkTools
 from .test_network_gate import create, events, network
+from .direct_mtls_pki import credentials
+from .test_probe_isolation144 import info
 
 
 def test_direct_lanes_require_mutual_tls():
@@ -31,6 +35,39 @@ async def test_two_uploads_share_one_pacer():
     assert await asyncio.gather(send(), send()) == [body, body]
     elapsed = asyncio.get_running_loop().time() - start
     assert elapsed >= (2 * len(body) - budget.chunk_size) / budget.rate
+
+
+@pytest.mark.parametrize("failure,code", [("foreign", "router_identity_mismatch"), ("silent", "node_unavailable")])
+async def test_event_transport_rejects_foreign_or_silent_stream(tmp_path, monkeypatch, failure, code):
+    _, tls = credentials(tmp_path / "pki")
+    cfg = tmp_path / "nodes.json"
+    cfg.write_text(json.dumps([dict(node_id="n", url="https://router.invalid", token_env="TEST", orgs=["o"],
+                                    routes=["r"], account_group="g", **tls)]))
+    path = "/v1/sessions/bound/turns/accepted/events"
+    calls = []
+    def reply(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/v1/node":
+            snapshot = info("n")
+            snapshot["capabilities"].append("turn_event_stream_v1")
+            return httpx.Response(200, json=snapshot)
+        assert request.url.params["after"] == "17" and request.headers["X-Atlas-Boot"] == "boot-n"
+        assert request.extensions["timeout"]["read"] is not None
+        if failure == "silent":
+            raise httpx.ReadTimeout("no heartbeat", request=request)
+        return httpx.Response(200, headers={"X-Atlas-Node": "n", "X-Atlas-Boot": "foreign"})
+    make_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: make_client(**kw, transport=httpx.MockTransport(reply)))
+    nodes = Nodes(str(cfg), tokens={"TEST": "test-key"})
+    try:
+        await nodes.probe("n")
+        with pytest.raises(GateError) as rejected:
+            async with nodes.event_stream("n", path, after=17, expected_boot="boot-n"):
+                pytest.fail("unattested stream delivered")
+        assert rejected.value.code == code
+        assert calls == [("GET", "/v1/node"), ("GET", path)]
+    finally:
+        await nodes.close()
 
 
 @pytest.mark.parametrize("network", ["direct_mtls"], indirect=True)

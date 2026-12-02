@@ -187,12 +187,11 @@ class Nodes:
             raise GateError(503, "node_unavailable", "Источник событий Router не подтверждён", node_id=node_id)
         headers = {"Accept": "text/event-stream", "X-Atlas-Node": node_id, "X-Atlas-Boot": expected_boot}
         client = self.event_clients[node_id]
-        # A quiet, running SDK turn can legitimately produce no records. EOF
-        # detaches this GET and recovery reads the original journal cursor.
-        timeout = httpx.Timeout(connect=client.timeout.connect, read=None,
-                                write=client.timeout.write, pool=client.timeout.pool)
+        # v1 sends transport heartbeats even when the SDK produces no events.
+        # Keep the existing HTTP read budget: a silent broken path should fall
+        # back to reading the journal. This never changes the turn's outcome.
         try:
-            async with client.stream("GET", path, params={"after": after}, headers=headers, timeout=timeout) as response:
+            async with client.stream("GET", path, params={"after": after}, headers=headers) as response:
                 if response.status_code == 200 and (
                     response.headers.get("X-Atlas-Node") != node_id
                     or response.headers.get("X-Atlas-Boot") != expected_boot
