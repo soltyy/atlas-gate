@@ -38,6 +38,72 @@ def standby_reference():
             for kind, node in [('router', 'vdska-codex'), ('router-claude', 'vdska-claude')]}
 
 
+def test_selector_guard_distinguishes_legacy_env_and_mandatory_live_status(guard_module, monkeypatch, tmp_path):
+    m = guard_module
+    pid = '123'
+    monkeypatch.setattr(m, 'selector_pid', lambda: pid)
+    environ = b'CODEX_BOOT_ID=old-c\0CLAUDE_BOOT_ID=old-a\0'
+    monkeypatch.setattr(m.Path, 'read_bytes', lambda path: environ)
+    assert m.selector_boots() == (pid, {'router': 'old-c', 'router-claude': 'old-a'})
+
+    environ += b'ROUTER_VERIFIED_PINS=/run/atlas-router-verified/verified-boots.env\0'
+    with pytest.raises(RuntimeError, match='no live pin status'):
+        m.selector_boots()
+    environ += b'ROUTER_PIN_STATUS_SOCKET=' + os.fsencode(tmp_path / 'missing.sock') + b'\0'
+    def missing(path, owner):
+        assert path == str(tmp_path / 'missing.sock') and owner == pid
+        raise FileNotFoundError(path)
+    monkeypatch.setattr(m, 'live_selector_boots', missing)
+    with pytest.raises(FileNotFoundError):
+        m.selector_boots()
+    monkeypatch.setattr(m, 'live_selector_boots', lambda path, owner: {'router': 'new-c', 'router-claude': 'new-a'})
+    assert m.selector_boots() == (pid, {'router': 'new-c', 'router-claude': 'new-a'})
+    changing_pid = iter(['123', '124'])
+    monkeypatch.setattr(m, 'selector_pid', lambda: next(changing_pid))
+    with pytest.raises(RuntimeError, match='restarted'):
+        m.selector_boots()
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux'), reason='HAProxy status socket uses Linux peer credentials')
+@pytest.mark.parametrize('reply,wrong_owner,valid', [
+    (b'{"codex":"new-c","claude":"new-a"}', False, True),
+    (b'{"codex":"old-c","codex":"new-c","claude":"new-a"}', False, False),
+    (b'[["codex","new-c"],["claude","new-a"]]', False, False),
+    (b'{"codex":"new-c","claude":null}', False, False),
+    (b'{"codex":"","claude":"new-a"}', False, False),
+    (b'{"codex":"new-c","claude":"new-a"}', True, False),
+])
+def test_guard_reads_exact_two_pins_from_haproxy_process(guard_module, tmp_path, reply, wrong_owner, valid):
+    path = str(tmp_path / 'p')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(path)
+        listener.listen()
+
+        def serve():
+            conn, _ = listener.accept()
+            with conn:
+                # The guard checks peer credentials before sending its request.
+                data = conn.recv(4096)
+                if data:
+                    assert data.startswith(b'GET /pins HTTP/1.1\r\n')
+                    conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(reply)).encode() + b'\r\n\r\n' + reply)
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            if valid:
+                assert guard_module.live_selector_boots(path, os.getpid()) == {'router': 'new-c', 'router-claude': 'new-a'}
+            elif b'""' in reply:
+                with pytest.raises(guard_module.SelectorPinPending):
+                    guard_module.live_selector_boots(path, os.getpid())
+            else:
+                with pytest.raises(RuntimeError):
+                    guard_module.live_selector_boots(path, os.getpid() + int(wrong_owner))
+        finally:
+            thread.join(5)
+        assert not thread.is_alive()
+
+
 @pytest.mark.parametrize('fault', ['wrong-direct-id', 'stale-running-pin', 'wrong-fi-boot', 'unreachable-fi'])
 def test_standby_cutover_verifies_distinct_nodes_live_pins_and_each_raw_path(guard_module, monkeypatch, fault):
     m = guard_module
@@ -163,7 +229,11 @@ def test_guard_failure_boundaries_and_rollback(tmp_path,monkeypatch,failure,stan
         previous = json.dumps([{'node_id': name, 'url': f'http://127.0.0.1:{ports[1] if standby in ("refresh", "bundle") else ports[0]}',
                                 'orgs': ['unchanged']} for name, ports in m.STANDBY_PORTS.items()]).encode()
         nodes_path.write_bytes(previous)
-        monkeypatch.setattr(m, 'dotenv_values', lambda path: {'ATLAS_GATE_NODES_FILE': str(nodes_path)})
+        def deploy_env(path):
+            if str(path).endswith('/verified-boots.env'):
+                return {'CODEX_BOOT_ID': 'router', 'CLAUDE_BOOT_ID': 'router-claude'}
+            return {'ATLAS_GATE_NODES_FILE': str(nodes_path)}
+        monkeypatch.setattr(m, 'dotenv_values', deploy_env)
         monkeypatch.setattr(m, 'check_selector', lambda states, **kw: None)
         if standby in ('refresh', 'bundle'):
             if standby == 'bundle':
@@ -221,6 +291,11 @@ def test_guard_failure_boundaries_and_rollback(tmp_path,monkeypatch,failure,stan
         args=list(map(str,args));events.append(tuple(args))
         if args==['systemctl','stop','atlas-gate']:
             assert not any(s['activeTurns'] for s in states().values()), 'Stop before SDK quiescence'
+        if args[:2] == ['/usr/sbin/haproxy', '-c']:
+            snapshot = Path(args[-1]).parent
+            assert kw['env']['ROUTER_PIN_STATUS_SOCKET'] == str(snapshot / 'pins.sock')
+            assert Path(kw['env']['ROUTER_VERIFIED_PINS']).read_text().splitlines() == [
+                'CODEX_BOOT_ID=router', 'CLAUDE_BOOT_ID=router-claude']
         if args[0] == '/usr/bin/python3' and args[1].endswith('/preflight.py'):
             return SimpleNamespace(stdout='CODEX_BOOT_ID=router\nCLAUDE_BOOT_ID=router-claude\n')
         if 'atlas_gate.admission_check' in args:

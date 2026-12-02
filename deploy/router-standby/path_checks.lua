@@ -1,5 +1,7 @@
 -- Each pair shares one HAProxy Lua state. A probe never receives client data.
 local routers = {}
+local pins_file = os.getenv("ROUTER_VERIFIED_PINS")
+local applied_dir = os.getenv("ROUTER_APPLIED_PIN_DIR")
 
 local function milliseconds(value)
     local number, unit = value:match("^(%d+)(%a*)$")
@@ -13,7 +15,7 @@ local timeout = milliseconds(os.getenv("ROUTER_PATH_CHECK_TIMEOUT") or "5s")
 
 -- The v1 wire contract has exactly three safe ASCII scalars. Reject unknown,
 -- duplicate, escaped or malformed fields instead of partially matching a JSON body.
-local function identity(router, body)
+local function identity(router, boot, body)
     if type(body) ~= "string" or #body > 2048 then return "untrusted" end
     local rest = body:match("^%s*{%s*(.-)%s*}%s*$")
     local fields = {}
@@ -32,18 +34,18 @@ local function identity(router, body)
         if index < 3 then rest = rest:match("^,%s*(.*)$") end
     end
     if rest ~= "" then return "untrusted" end
-    if fields.nodeId ~= router.id or fields.bootId ~= router.boot then return "mismatch" end
+    if fields.nodeId ~= router.id or fields.bootId ~= boot then return "mismatch" end
     return "verified"
 end
 
-local function fetch_identity(router, path)
+local function fetch_identity(router, path, boot)
     local response = core.httpclient():get{
         url = "http://127.0.0.1:" .. path.port .. "/v1/node/identity",
         headers = {["X-Atlas-Token"] = {router.token}, ["X-Atlas-Node"] = {router.id},
-                   ["X-Atlas-Boot"] = {router.boot}},
+                   ["X-Atlas-Boot"] = {boot}},
         timeout = timeout,
     }
-    if response.status == 200 then return identity(router, response.body) end
+    if response.status == 200 then return identity(router, boot, response.body) end
     if response.status == 409 then return "mismatch" end
     if response.status == 0 or response.status == 502 or response.status == 503 or response.status == 504 then
         return "unavailable"
@@ -52,8 +54,14 @@ local function fetch_identity(router, path)
 end
 
 local function check(router, path, generation)
-    local ok, outcome = pcall(fetch_identity, router, path)
+    local epoch = router.owner.epoch
+    local ok, outcome = pcall(fetch_identity, router, path, router.owner.boot)
     if not ok then outcome = "unavailable" end
+    if epoch ~= router.owner.epoch then
+        -- Wake the waiter, but never let a late response change the new pin's state.
+        router.results:push({generation=generation, outcome="superseded"})
+        return
+    end
     -- Only identity evidence can retire or re-admit a boot. A newer transport
     -- failure cannot hide a late 409 from the original pair.
     if outcome == "mismatch" and generation >= path.evidence then
@@ -100,9 +108,9 @@ local function monitor(router)
     end
 end
 
-local function add_lane(name, prefix, ports, authority)
+local function add_lane(name, prefix, ports, authority, owner)
     local router = {name=name, authority=authority, id=assert(os.getenv(prefix .. "NODE_ID")),
-                    boot=assert(os.getenv(prefix .. "BOOT_ID")), token=assert(os.getenv(prefix .. "CHECK_TOKEN")),
+                    owner=owner, token=assert(os.getenv(prefix .. "CHECK_TOKEN")),
                     paths={}, results=core.queue(), generation=0}
     for _, direction in ipairs({"direct", "standby"}) do
         local path = {name=direction, applied=0, evidence=0, port=assert(os.getenv(ports .. direction:upper() .. "_PORT"))}
@@ -110,20 +118,113 @@ local function add_lane(name, prefix, ports, authority)
         table.insert(router.paths, path)
     end
     routers[name] = router
+    table.insert(owner.lanes, router)
     core.register_task(monitor, router)
+end
+
+-- The enrol service replaces the complete two-pin file atomically. Read at
+-- observation time only. Neither request routing nor tool delivery reads disk.
+local function desired_pin(name)
+    local f = io.open(pins_file, "rb")
+    if not f then return nil end
+    local data = f:read(321)
+    f:close()
+    if type(data) ~= "string" then return nil end
+    data = data:gsub("\r\n", "\n")
+    local first, a, second, b = data:match("^([A-Z]+)_BOOT_ID=([%w_-]+)\n([A-Z]+)_BOOT_ID=([%w_-]+)\n?$")
+    if not first or first == second or #a > 128 or #b > 128 then return nil end
+    if (first == "CODEX" and second == "CLAUDE") or (first == "CLAUDE" and second == "CODEX") then
+        return name:upper() == first and a or b
+    end
+end
+
+-- This private cache can recognize a previously admitted pin, never authorize
+-- another one. Loss or truncation requires the full multi-path proof again.
+local function known_pin(name, boot)
+    if not applied_dir or desired_pin(name) ~= boot then return false end
+    local f = io.open(applied_dir .. "/" .. name, "rb")
+    if not f then return false end
+    local value = f:read(130)
+    f:close()
+    return value == boot .. "\n"
+end
+
+local function remember_pin(name, boot)
+    if not applied_dir then return true end
+    local path = applied_dir .. "/" .. name
+    local f = io.open(path .. ".new", "wb")
+    if not f then return false end
+    local written = f:write(boot, "\n")
+    local closed = f:close()
+    if written and closed and os.rename(path .. ".new", path) then return true end
+    os.remove(path .. ".new")
+    return false
+end
+
+local function verify_candidate(owner, candidate)
+    -- A file saved before a second reboot is insufficient. Verify the proposed
+    -- boot on both control paths, both file paths and finally control direct.
+    for _, lane in ipairs(owner.lanes) do
+        for _, path in ipairs(lane.paths) do
+            local ok, result = pcall(fetch_identity, lane, path, candidate)
+            if not ok or result ~= "verified" then return false end
+        end
+    end
+    local control = owner.lanes[1]
+    local ok, result = pcall(fetch_identity, control, control.direct, candidate)
+    return ok and result == "verified"
+end
+
+local function reconcile_pin(name, owner)
+    while true do
+        local candidate = desired_pin(name)
+        if candidate and (not owner.admitted or candidate ~= owner.boot) and verify_candidate(owner, candidate)
+                and desired_pin(name) == candidate then
+            -- One Lua state, no yields between the boot change and the last
+            -- lane. Existing streams keep their assigned backend.
+            if remember_pin(name, candidate) then
+                owner.boot, owner.admitted = candidate, true
+                owner.epoch = owner.epoch + 1
+                for _, lane in ipairs(owner.lanes) do
+                    for _, path in ipairs(lane.paths) do
+                        path.ready, path.foreign, path.outcome = true, false, "verified"
+                    end
+                end
+                core.Info("identity pin applied " .. name .. " boot=" .. candidate)
+            else
+                core.Warning("identity pin cache write failed " .. name)
+            end
+        end
+        core.msleep(interval)
+    end
 end
 
 for _, name in ipairs({"codex", "claude"}) do
     local prefix = name:upper() .. "_"
-    add_lane(name, prefix, prefix, name)
+    local boot = assert(os.getenv(prefix .. "BOOT_ID"))
+    assert(#boot <= 128 and boot:match("^[%w_-]+$"), "invalid initial boot ID")
+    local owner = {boot=boot, epoch=0, lanes={}, admitted=not pins_file or known_pin(name, boot)}
+    add_lane(name, prefix, prefix, name, owner)
     if os.getenv("ATLAS_FILE_LANES") == "1" then
-        add_lane(name .. "_files", prefix, prefix .. "FILE_", name)
+        add_lane(name .. "_files", prefix, prefix .. "FILE_", name, owner)
     end
+    if pins_file then core.register_task(reconcile_pin, name, owner) end
 end
+
+core.register_service("pin_status", "http", function(applet)
+    local body = string.format('{"codex":"%s","claude":"%s"}\n',
+                               routers.codex.owner.admitted and routers.codex.owner.boot or "",
+                               routers.claude.owner.admitted and routers.claude.owner.boot or "")
+    applet:set_status(200)
+    applet:add_header("content-type", "application/json")
+    applet:add_header("content-length", tostring(#body))
+    applet:start_response()
+    applet:send(body)
+end)
 
 -- Called only when a NEW connection is assigned. Existing streams stay put.
 core.register_fetches("path_ready", function(_, name, path)
     local router = routers[name]
-    return router[path].ready == true and not router[path].foreign and not router.direct.foreign
+    return router.owner.admitted and router[path].ready == true and not router[path].foreign and not router.direct.foreign
         and not routers[router.authority].direct.foreign
 end)

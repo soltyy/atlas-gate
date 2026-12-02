@@ -4,11 +4,15 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import re
+import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -369,18 +373,68 @@ def replace_nodes(path, expected, updated):
         Path(temporary).unlink(missing_ok=True)
 
 
-def selector_boots():
-    """Read only the two public boot pins of the running HAProxy, including after re-enrol."""
+def selector_pid():
     pid = run(['systemctl', 'show', 'atlas-router-selector.service', '-p', 'MainPID', '--value'],
               text=True, capture_output=True).stdout.strip()
     if not pid.isdigit() or int(pid) <= 1:
         raise RuntimeError('Router selector is not running')
+    return pid
+
+
+class SelectorPinPending(RuntimeError):
+    """The selector is running but has not admitted both boot IDs yet."""
+
+
+def live_selector_boots(socket_path, pid):
+    """Read the snapshot held by the service's running HAProxy (Type=exec, -db)."""
+    if not os.path.isabs(socket_path):
+        raise RuntimeError('Selector pin status requires an absolute Unix socket path')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(5)  # Bound only the diagnostic read. Failure does not authorize cutover.
+        conn.connect(socket_path)
+        credentials = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+        if struct.unpack('3i', credentials)[0] != int(pid):
+            raise RuntimeError('Selector pin status is served by a different process')
+        conn.sendall(b'GET /pins HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')
+        with http.client.HTTPResponse(conn) as response:
+            response.begin()
+            if response.status != 200:
+                raise RuntimeError('Selector pin status unavailable')
+            raw = response.read(2049)
+    if len(raw) > 2048:
+        raise RuntimeError('Selector pin status exceeds expected size')
+    pairs = json.loads(raw, object_pairs_hook=list)
+    if not isinstance(pairs, list) or len(pairs) != 2 or any(type(pair) is not tuple for pair in pairs):
+        raise RuntimeError('Invalid selector pin status')
+    pins = dict(pairs)
+    if pins.keys() != {'codex', 'claude'} or not all(
+            isinstance(v, str) and re.fullmatch(r'[A-Za-z0-9_-]{0,128}', v) for v in pins.values()):
+        raise RuntimeError('Invalid selector pin identities')
+    if not all(pins.values()):
+        raise SelectorPinPending('Selector has not yet admitted both boot IDs')
+    return {'router': pins['codex'], 'router-claude': pins['claude']}
+
+
+def selector_boots():
+    """Inspect in-memory pins for dynamic selectors and startup pins for legacy selectors."""
+    pid = selector_pid()
     wanted = {t.pin.encode('ascii'): kind for kind, t in STANDBY_TARGETS.items()}
-    pins = {}
+    startup_pins = {}
+    socket_path = None
+    reads_live_pins = False
     for entry in (Path('/proc') / pid / 'environ').read_bytes().split(b'\0'):
         key, _, value = entry.partition(b'=')
-        if key in wanted:
-            pins[wanted[key]] = value.decode('ascii')
+        if key == b'ROUTER_PIN_STATUS_SOCKET':
+            socket_path = os.fsdecode(value)
+        elif key == b'ROUTER_VERIFIED_PINS':
+            reads_live_pins = True
+        elif key in wanted:
+            startup_pins[wanted[key]] = value.decode('ascii')
+    if reads_live_pins and socket_path is None:
+        raise RuntimeError('Dynamic selector has no live pin status socket')
+    pins = startup_pins if socket_path is None else live_selector_boots(socket_path, pid)
+    if selector_pid() != pid:
+        raise RuntimeError('Selector restarted while reading its pins')
     return pid, pins
 
 
@@ -467,10 +521,18 @@ def qualify_selector_bundle(directory, expected_hashes, before):
         root = Path(snapshot)
         write_selector_files(root, files)
         env = dict(os.environ, **dotenv_values('/etc/atlas/router-standby/runtime.env'))
-        env.update(dotenv_values('/var/lib/atlas-router-standby/verified-boots.env'))
+        enrolled = dotenv_values('/var/lib/atlas-router-standby/verified-boots.env')
+        env.update(enrolled)
         if FILE_LANE_ENV.is_file():
             env.update(dotenv_values(FILE_LANE_ENV))
         env['ROUTER_PATH_WATCHER'] = str(root / 'path_checks.lua')
+        # Exercise the dynamic frontend during -c. Never bind or read the live
+        # socket through the qualification environment. Legacy bundles ignore these.
+        pin_snapshot = root / 'verified-boots.env'
+        pin_snapshot.write_text(''.join(f'{t.pin}={enrolled[t.pin]}\n' for t in STANDBY_TARGETS.values()), encoding='ascii')
+        env['ROUTER_VERIFIED_PINS'] = str(pin_snapshot)
+        env['ROUTER_PIN_STATUS_SOCKET'] = str(root / 'pins.sock')
+        env['ROUTER_APPLIED_PIN_DIR'] = str(root)
         run(['/usr/sbin/haproxy', '-c', '-f', root / 'haproxy.cfg'], env=env, capture_output=True)
         result = run(['/usr/bin/python3', root / 'preflight.py'], env=env, capture_output=True, text=True)
         pins = dict(line.split('=', 1) for line in result.stdout.splitlines())
@@ -509,7 +571,7 @@ def refresh_standby_pins(before, install=None, *, file_ports=None):
             if file_ports:
                 check_file_selectors(before, file_ports)
             return
-        except httpx.TransportError:
+        except (httpx.TransportError, FileNotFoundError, ConnectionError, TimeoutError, SelectorPinPending):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(.5)

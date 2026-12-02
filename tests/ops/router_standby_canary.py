@@ -56,6 +56,8 @@ class Route(ThreadingHTTPServer):
         self.business_reads = 0
         self.checked = threading.Event()
         self.health_probes = Counter()
+        self.check_boot_header = False
+        self.before_identity = None
         self.release_stream = threading.Event()
 
 
@@ -83,6 +85,9 @@ class Handler(BaseHTTPRequestHandler):
             route.sdk_probes += 1
             return self.reply(500, {})
         if target.path == "/v1/node/identity":
+            supplied_boot = self.headers.get("X-Atlas-Boot")
+            if route.before_identity:
+                route.before_identity(supplied_boot)
             identity = route.identity
             route.probe_times.append(time.monotonic())
             route.health_probes[identity] += 1
@@ -96,6 +101,11 @@ class Handler(BaseHTTPRequestHandler):
             route.checked.set()
             if identity is None:
                 return self.reply(503, {})
+            if route.check_boot_header and any(
+                supplied is not None and supplied != expected
+                for supplied, expected in zip((self.headers.get("X-Atlas-Node"), supplied_boot), identity)
+            ):
+                return self.reply(409, {})
             value = {"nodeId": identity[0], "bootId": identity[1], "protocolVersion": 1}
             if route.catalog_bytes:
                 value["catalog"] = "x" * route.catalog_bytes
@@ -220,7 +230,8 @@ def check_preflight(script, env, nodes, routes):
         verify("--write-pins", pin_file).check_returncode()
         previous = pin_file.read_bytes()
         assert previous.decode("ascii") == result.stdout
-        assert pin_file.stat().st_mode & 0o077 == 0
+        # Public boot IDs must be readable by the selector's separate service user.
+        assert pin_file.stat().st_mode & 0o777 == 0o644
         standby.identity = None
         try:
             assert verify("--write-pins", pin_file).returncode != 0
@@ -481,6 +492,205 @@ def make_lane(stack, node, front_sockets, settings, prefix):
     return port, routes
 
 
+def make_topology(stack, env):
+    nodes, ports, routes = {}, {}, {}
+    file_ports, file_routes = {}, {}
+    front_sockets = []
+    for name in ("codex", "claude"):
+        node = nodes[name] = Node(name)
+        prefix = name.upper() + "_"
+        env[prefix + "CHECK_TOKEN"] = node.token
+        env[prefix + "NODE_ID"] = node.node_id
+        ports[name], routes[name] = make_lane(stack, node, front_sockets, env, prefix)
+        file_ports[name], file_routes[name] = make_lane(stack, node, front_sockets, env, prefix + "FILE_")
+    # Reserve every frontend until all fixture ports have been allocated.
+    for sock in front_sockets:
+        sock.close()
+    return nodes, ports, routes, file_ports, file_routes
+
+
+def selector_pins(path):
+    try:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.settimeout(2)
+            sock.connect(str(path))
+            with contextlib.closing(http.client.HTTPConnection("localhost")) as conn:
+                conn.sock = sock
+                conn.request("GET", "/pins")
+                response = conn.getresponse()
+                assert response.status == 200
+                return json.loads(response.read())
+    except (OSError, http.client.RemoteDisconnected):
+        return None  # The frontend may still be starting.
+
+
+def boot_recovery(cmd, config, script, env):
+    """Run the production reconciler and inspect the pins in the HAProxy process."""
+    with contextlib.ExitStack() as stack:
+        state = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        pin_file, status_socket = state / "verified-boots.env", state / "status.sock"
+        applied = state / "applied"
+        applied.mkdir(mode=0o700)
+        settings = dict(env, ATLAS_FILE_LANES="1", ROUTER_PATH_CHECK_INTERVAL="200ms",
+                        ROUTER_VERIFIED_PINS=str(pin_file), ROUTER_PIN_STATUS_SOCKET=str(status_socket),
+                        ROUTER_APPLIED_PIN_DIR=str(applied))
+        nodes, ports, routes, files, file_routes = make_topology(stack, settings)
+        all_paths = {name: [*routes[name].values(), *file_routes[name].values()] for name in nodes}
+        initial = {name: node.boot_id for name, node in nodes.items()}
+        for name, paths in all_paths.items():
+            settings[name.upper() + "_BOOT_ID"] = initial[name]
+            for path in paths:
+                path.check_boot_header = True
+
+        def preflight(mode):
+            return subprocess.run([sys.executable, str(script), mode, pin_file],
+                                  env=settings, capture_output=True, text=True, timeout=30)
+
+        def rotate(name):
+            node = nodes[name]
+            node.boot_id = secrets.token_hex(16)
+            for path in all_paths[name]:
+                path.identity = node.node_id, node.boot_id
+            return node.boot_id
+
+        def expect_routes(proc, name, available):
+            for lane, via in ((ports, "direct"), (files, "file-direct")):
+                def observed():
+                    status, route, _ = request(lane[name], nodes[name], "/canary/route")
+                    return (status, route) == (200, via) if available else status in (None, 502, 503, 504)
+                wait_for(f"{name}/{via} available={available}", proc, observed)
+
+        def boot_environment():
+            return dict(settings, **dict(line.split("=", 1) for line in pin_file.read_text().splitlines()))
+
+        preflight("--write-pins").check_returncode()
+        codex = nodes["codex"]
+        upload = b'{"id":"boot-canary","attachments":[]}'
+        with selector(cmd, config, settings) as proc:
+            for name in nodes:
+                expect_routes(proc, name, True)
+            assert selector_pins(status_socket) == initial
+            ack = request(files["codex"], codex, UPLOAD, upload, key=UPLOAD_KEY)
+            assert ack[0] is None or ack[0] >= 500
+            assert codex.file_posts == [("file-direct", UPLOAD_KEY, upload)]
+
+            # A neighbouring stream must finish on the same connection throughout the rotation.
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", ports["claude"], timeout=8)) as conn:
+                conn.request("GET", "/canary/stream", headers={"X-Atlas-Token": nodes["claude"].token})
+                stream = conn.getresponse()
+                assert stream.status == 200 and stream.read(1) == b"a"
+                try:
+                    old_file = pin_file.read_bytes()
+                    candidate = rotate("codex")
+                    fi = routes["codex"]["standby"]
+                    file_fi = file_routes["codex"]["standby"]
+                    fi.identity = None
+                    expect_routes(proc, "codex", False)
+                    for missing, value in ((fi, None), (file_fi, (codex.node_id, initial["codex"]))):
+                        missing.identity = value
+                        preflight("--reconcile-pins")
+                        assert pin_file.read_bytes() == old_file and selector_pins(status_socket) == initial
+                        expect_routes(proc, "codex", False)
+                        missing.identity = codex.node_id, candidate
+
+                    # The next restart occurs after FI answered A, before the final direct sample.
+                    def restart_during_proof(supplied_boot):
+                        if supplied_boot == candidate:
+                            routes["codex"]["direct"].identity = codex.node_id, "newer-boot"
+                    file_fi.before_identity = restart_during_proof
+                    try:
+                        preflight("--reconcile-pins")
+                        assert routes["codex"]["direct"].identity == (codex.node_id, "newer-boot")
+                        assert pin_file.read_bytes() == old_file and selector_pins(status_socket) == initial
+                    finally:
+                        file_fi.before_identity = None
+                    accepted = dict(initial, codex=rotate("codex"))
+                    preflight("--reconcile-pins").check_returncode()
+                    wait_for("actual selector adopted Codex only", proc,
+                             lambda: selector_pins(status_socket) == accepted)
+                    for name in nodes:
+                        expect_routes(proc, name, True)
+                finally:
+                    routes["claude"]["direct"].release_stream.set()
+                assert stream.read() == b"b"
+            receipt = request(ports["codex"], codex, UPLOAD_RECEIPT)
+            assert receipt == (200, "direct", {"requestId": UPLOAD_KEY, "nodeId": codex.node_id,
+                               "bootId": initial["codex"], "sha256": hashlib.sha256(upload).hexdigest()})
+            saved = pin_file.stat()
+            preflight("--reconcile-pins").check_returncode()
+            assert (saved.st_ino, saved.st_mtime_ns) == (pin_file.stat().st_ino, pin_file.stat().st_mtime_ns)
+
+        # Both Router processes reboot while the selector is down. Its environment still has A.
+        current = {name: rotate(name) for name in nodes}
+        fi.identity = codex.node_id, accepted["codex"]
+        with selector(cmd, config, settings) as proc:
+            for name in nodes:
+                expect_routes(proc, name, False)
+            preflight("--reconcile-pins")
+            def peer_ready():
+                live = selector_pins(status_socket)
+                return (live is not None and live.get("claude") == current["claude"]
+                        and live.get("codex") != current["codex"])
+            wait_for("independent peer recovered with Codex in disagreement", proc,
+                     peer_ready)
+            expect_routes(proc, "codex", False)
+            expect_routes(proc, "claude", True)
+
+        # Durable write succeeds while the consumer is stopped. Restart alone must apply it.
+        fi.identity = codex.node_id, current["codex"]
+        preflight("--reconcile-pins").check_returncode()
+        with selector(cmd, config, settings) as proc:
+            wait_for("restart catches up to both saved pins", proc, lambda: selector_pins(status_socket) == current)
+            for name in nodes:
+                expect_routes(proc, name, True)
+                routes[name]["direct"].identity = None
+                file_routes[name]["direct"].identity = None
+                for lane, via in ((ports, "standby"), (files, "file-standby")):
+                    wait_for(f"{name} new boot carries requests on {via}", proc,
+                             lambda: request(lane[name], nodes[name], "/canary/route")[:2] == (200, via))
+            assert request(ports["codex"], codex, UPLOAD_RECEIPT) == (200, "standby", receipt[2])
+            assert codex.file_posts == [("file-direct", UPLOAD_KEY, upload)]
+            assert not nodes["claude"].file_posts and all(not n.posts for n in nodes.values())
+            assert all(p.sdk_probes == 0 for paths in all_paths.values() for p in paths)
+
+        # A previously applied boot survives a selector restart with just FI available.
+        with selector(cmd, config, boot_environment()) as proc:
+            for name in nodes:
+                for lane, via in ((ports, "standby"), (files, "file-standby")):
+                    wait_for(f"{name} cold start on proven {via}", proc,
+                             lambda: request(lane[name], nodes[name], "/canary/route")[:2] == (200, via))
+            assert selector_pins(status_socket) == current
+
+        # systemd now supplies new saved values which the selector has never admitted.
+        proposed = {name: rotate(name) for name in nodes}
+        preflight("--reconcile-pins").check_returncode()
+        file_fi.identity = codex.node_id, current["codex"]
+        peer = nodes["claude"]
+        routes["claude"]["standby"].identity = peer.node_id, current["claude"]
+        split_paths = [file_fi, routes["claude"]["standby"]]
+        probes = [path.health_probes[path.identity] for path in split_paths]
+        before_reads = sum(path.business_reads for paths in all_paths.values() for path in paths)
+        with selector(cmd, config, boot_environment()) as proc:
+            def no_admission_after_probes():
+                for name in nodes:
+                    for lane in (ports, files):
+                        assert request(lane[name], nodes[name], "/canary/route")[0] in (None, 502, 503, 504)
+                return all(path.health_probes[path.identity] >= n + 2 for path, n in zip(split_paths, probes))
+            wait_for("unapplied env pins stay fenced through repeated conflicting observations", proc,
+                     no_admission_after_probes)
+            assert sum(path.business_reads for paths in all_paths.values() for path in paths) == before_reads
+            file_fi.identity = codex.node_id, proposed["codex"]
+            expect_routes(proc, "codex", True)
+            expect_routes(proc, "claude", False)
+            routes["claude"]["standby"].identity = peer.node_id, proposed["claude"]
+            expect_routes(proc, "claude", True)
+            assert selector_pins(status_socket) == proposed
+            assert codex.file_posts == [("file-direct", UPLOAD_KEY, upload)]
+        print("PASS boot recovery: live ordinary/file traffic, split proof, concurrent reboot, "
+              "unchanged neighbouring stream, lost ACK without replay, crash after publication, "
+              "cold cached vs never-applied boot")
+
+
 def split_lanes(cmd, config, script, env, nodes, control, files, control_routes, file_routes):
     settings = dict(env, ATLAS_FILE_LANES="1", ROUTER_PATH_CHECK_INTERVAL="250ms")
     # Enrol must compare the raw file ports against the same control Router.
@@ -575,25 +785,14 @@ def main():
         env.pop("ATLAS_FILE_LANES", None)
         env["ROUTER_PATH_CHECK_INTERVAL"] = "1s"
         env["ROUTER_PATH_WATCHER"] = str(config.with_name("path_checks.lua"))
-        nodes, ports, routes = {}, {}, {}
-        file_ports, file_routes = {}, {}
-        # Reserve every frontend until all fixture ports have been allocated.
-        front_sockets = []
-        for name in ("codex", "claude"):
-            node = nodes[name] = Node(name)
-            prefix = name.upper() + "_"
-            env[prefix + "CHECK_TOKEN"] = node.token
-            env[prefix + "NODE_ID"] = node.node_id
-            ports[name], routes[name] = make_lane(stack, node, front_sockets, env, prefix)
-            file_ports[name], file_routes[name] = make_lane(stack, node, front_sockets, env, prefix + "FILE_")
+        nodes, ports, routes, file_ports, file_routes = make_topology(stack, env)
         script = (args.preflight or config.with_name("preflight.py")).resolve(strict=True)
         check_preflight(script, env, nodes, routes)
         for paths in routes.values():
             for route in paths.values():
                 route.checked.clear()
-        for s in front_sockets:
-            s.close()
         cmd = [args.haproxy, "-f", str(config)]
+        boot_recovery(cmd, config, script, env)
         split_lanes(cmd, config, script, env, nodes, ports, file_ports, routes, file_routes)
         subprocess.run([*cmd, "-c"], check=True, cwd=config.parent, env=env)
         paired_timeouts(cmd, config, env, ports, nodes, routes)

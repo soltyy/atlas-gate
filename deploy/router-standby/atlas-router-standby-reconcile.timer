@@ -1,0 +1,10 @@
+[Unit]
+Description=Observe Router identities and reconcile changed boots
+
+[Timer]
+OnBootSec=0
+OnUnitInactiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
