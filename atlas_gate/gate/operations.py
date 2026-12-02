@@ -67,6 +67,10 @@ class Operations:
             store._exec('ALTER TABLE router_operations ADD COLUMN file_preflight TEXT')
         if 'idle_file_scope' not in columns:
             store._exec('ALTER TABLE router_operations ADD COLUMN idle_file_scope TEXT')
+        store._exec("""CREATE INDEX IF NOT EXISTS router_unresolved_operations ON router_operations(state)
+                       WHERE state IN ('prepared','unknown')""")
+        store._exec("""CREATE INDEX IF NOT EXISTS router_accounted_turn ON router_operations(session_id,turn_id)
+                       WHERE finished=1 AND accounted=1 AND turn_id IS NOT NULL""")
         store._exec("""CREATE INDEX IF NOT EXISTS router_idle_file_source ON router_operations(session_id)
                        WHERE idle_file_scope IS NOT NULL""")
         store._exec("""CREATE INDEX IF NOT EXISTS router_steer_identity ON router_operations(
@@ -481,8 +485,22 @@ class Operations:
                     continue
 
     async def reconcile(self, nodes):
-        rows = self.store._all("""SELECT * FROM router_operations WHERE state IN ('prepared','unknown')
-            OR (steer IS NOT NULL AND json_extract(steer,'$.state') IN ('accepted','unknown'))""")
+        # A closed session and an accounted terminal on the exact source turn
+        # stop background polling of a confirmed unknown projection. The original
+        # receipt, explicit GET and later steer_absorbed evidence remain usable.
+        rows = self.store._all("""SELECT o.* FROM router_operations o WHERE o.state IN ('prepared','unknown')
+            UNION ALL SELECT o.* FROM router_operations o WHERE o.state NOT IN ('prepared','unknown')
+                AND o.steer IS NOT NULL AND json_extract(o.steer,'$.state') IN ('accepted','unknown')
+                AND NOT EXISTS (
+                    SELECT 1 FROM router_bindings b JOIN router_operations prompt ON prompt.session_id=b.id
+                    WHERE b.id=o.session_id AND b.status='closed' AND b.device_id=o.device_id
+                      AND b.node_id=o.node_id AND b.local_id=json_extract(o.steer,'$.sessionId')
+                      AND b.org=json_extract(o.steer,'$._org') AND o.boot_id=json_extract(o.steer,'$._targetBoot')
+                      AND prompt.device_id=o.device_id AND prompt.node_id=o.node_id AND prompt.boot_id=o.boot_id
+                      AND prompt.turn_id=json_extract(o.steer,'$.turnId') AND prompt.path='/v1/sessions/'||b.local_id||'/prompt'
+                      AND prompt.finished=1 AND prompt.accounted=1 AND o.state='complete' AND o.status=200
+                      AND json_extract(o.steer,'$.state')='unknown' AND json_extract(o.steer,'$._lookupUnknown')=1
+                )""")
         for row in rows:
             try:
                 # Новое boot допускается только при чтении журнала, не исполнении старой команды.

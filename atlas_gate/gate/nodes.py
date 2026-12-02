@@ -33,6 +33,16 @@ TURN_EVENTS = re.compile(r"/v1/sessions/[^/]+/turns/[^/]+/events")
 UPLOAD = re.compile(r"/v1/sessions/[^/]+/(?:documents|files|files/adaptive/[^/]+)")
 
 
+@dataclass(frozen=True)
+class FileReadOwner:
+    """One file listing and its optional session-metadata read on the same origin."""
+    node_id: str
+    local_id: str
+    boot: str
+    client: httpx.AsyncClient
+    registration: Node
+
+
 def _http_cause(failed: httpx.HTTPError) -> str:
     name = type(failed).__name__
     return name if getattr(httpx, name, None) is type(failed) else "HTTPError"
@@ -233,7 +243,7 @@ class Nodes:
                     node_id, reason, cause, failure.correlation_id)
 
     async def _probe(self, node_id: str) -> dict | None:
-        if not self.config[node_id].enabled or self.revoked(node_id):
+        if self.config.get(node_id) is None or not self.config[node_id].enabled or self.revoked(node_id):
             self.snapshots.pop(node_id, None)
             self._probe_failures.pop(node_id, None)
             return None
@@ -273,7 +283,7 @@ class Nodes:
                 raise ValueError("invalid catalog")
             if not {"durable_commands", "durable_events"}.issubset(info.get("capabilities", [])):
                 raise ValueError("Gate требует дисковый журнал Router")
-            if not self.config[node_id].enabled or self.revoked(node_id):
+            if self.config.get(node_id) is None or not self.config[node_id].enabled or self.revoked(node_id):
                 self.snapshots.pop(node_id, None)
                 self._probe_failures.pop(node_id, None)
                 return None
@@ -337,12 +347,26 @@ class Nodes:
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as error:
             raise GateError(503, "node_unavailable", "Router не подтвердил идентичность на выбранном канале",
                             node_id=node_id) from error
-        if not self.config[node_id].enabled or self.revoked(node_id):
+        if self.config.get(node_id) is None or not self.config[node_id].enabled or self.revoked(node_id):
             raise GateError(503, "node_unavailable", "Router не подключён", node_id=node_id)
         return boot
 
+    async def file_read_owner(self, node_id, local_id):
+        node = self.config.get(node_id)
+        if node is None or not node.enabled or self.revoked(node_id):
+            raise GateError(503, "node_unavailable", "Router не подключён", node_id=node_id)
+        client = self.clients[node_id]
+        if node.transport != "direct" or isinstance(client, ChannelClient):
+            return None
+        snapshot = self.snapshots.get(node_id)
+        if snapshot and time.monotonic() - snapshot["observed"] <= 5:
+            boot = snapshot["bootId"]
+        else:
+            boot = await self._transport_identity(client, node_id, None, legacy_probe=True)
+        return FileReadOwner(node_id, local_id, boot, client, node)
+
     async def request(self, node_id: str, method: str, path: str, *, content=b"", params=None,
-                      expected_boot=None, request_id=None, tool_result_turn=None, idle_file_digest=None):
+                      expected_boot=None, request_id=None, tool_result_turn=None, idle_file_digest=None, file_read=None):
         node = self.config.get(node_id)
         if node is None or not node.enabled or self.revoked(node_id):
             raise GateFreshNodeError('Router не подключён', node_id=node_id, method=method,
@@ -355,7 +379,14 @@ class Nodes:
         journal = (direct_http and method == "GET" and len(journal_path) == 4
                    and journal_path[:3] == ["", "v1", "commands"] and bool(journal_path[3]))
         info = self.snapshots.get(node_id)
-        if journal:
+        if file_read is not None:
+            prefix = "/v1/sessions/" + quote(file_read.local_id, safe="") + "/"
+            if (not direct_http or method != "GET" or path not in (prefix + "files", prefix + "reconcile")
+                    or node_id != file_read.node_id or node is not file_read.registration
+                    or client is not file_read.client or expected_boot != file_read.boot):
+                raise GateError(409, "router_identity_mismatch", "Владелец чтения каталога изменился")
+            info = {"bootId": file_read.boot}
+        elif journal:
             boot = await self._transport_identity(client, node_id, expected_boot, legacy_probe=True)
             info = {"bootId": boot}
         elif not info or time.monotonic() - info["observed"] > 5:
@@ -453,6 +484,9 @@ class Nodes:
                             "ответ Router не получен; повтор на другом узле запрещён", node_id=node_id,
                             reason='transport_unavailable', phase='request', cause=cause,
                             correlationId=correlation_id) from failed
+        if file_read is not None and (self.config.get(node_id) is not node or not node.enabled
+                                      or self.clients.get(node_id) is not client or self.revoked(node_id)):
+            raise GateError(503, "node_unavailable", "Router изменён или отозван", node_id=node_id)
         if journal:
             if not node.enabled or self.revoked(node_id):
                 raise GateError(503, "node_unavailable", "Router не подключён", node_id=node_id)
