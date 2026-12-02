@@ -483,13 +483,17 @@ class Routing:
             except (GateError, ValueError, KeyError, TypeError):
                 continue
 
-    async def recover_boot(self, binding):
-        info = self.nodes.snapshots.get(binding["node_id"])
-        if not info or time.monotonic() - info.get("observed", 0) > 5:
-            info = await self.nodes.probe(binding["node_id"])
+    async def recover_boot(self, binding, *, file_read=None):
+        if file_read is None:
+            info = self.nodes.snapshots.get(binding["node_id"])
+            if not info or time.monotonic() - info.get("observed", 0) > 5:
+                info = await self.nodes.probe(binding["node_id"])
+        else:
+            info = {"bootId": file_read.boot}
         if not info or info["bootId"] == binding["boot_id"]:
             return binding
-        response = await self.nodes.request(binding["node_id"], "GET", "/v1/sessions/" + binding["local_id"] + "/reconcile")
+        options = {"file_read": file_read, "expected_boot": file_read.boot} if file_read is not None else {}
+        response = await self.nodes.request(binding["node_id"], "GET", "/v1/sessions/" + binding["local_id"] + "/reconcile", **options)
         if response.status_code != 200:
             raise GateError(409, "resume_unavailable", "Router не подтвердил постоянную сессию")
         saved = response.json()
@@ -499,8 +503,14 @@ class Routing:
             raise GateError(409, "resume_unavailable", "история SDK не совпадает")
         from .input_recovery import validate
         validate(saved.get('inputRecovery'), binding['local_id'], saved.get('sdkSessionId'))
-        self.store._exec("UPDATE router_bindings SET boot_id=?,sdk_id=COALESCE(sdk_id,?) WHERE id=?",
-                         (info["bootId"], saved.get('sdkSessionId'), binding["id"]))
+        changed = self.store._exec("""UPDATE router_bindings SET boot_id=?,sdk_id=COALESCE(sdk_id,?)
+            WHERE id=? AND node_id=? AND local_id=? AND device_id=? AND org=? AND status=?
+            AND (boot_id=? OR boot_id=?) AND (sdk_id IS ? OR sdk_id IS ?)""",
+            (info["bootId"], saved.get('sdkSessionId'), binding["id"], binding["node_id"], binding["local_id"],
+             binding["device_id"], binding["org"], binding["status"], binding["boot_id"], info["bootId"],
+             binding['sdk_id'], saved.get('sdkSessionId')))
+        if not changed:
+            raise GateError(409, 'router_identity_mismatch', 'Привязка сессии изменилась во время сверки')
         return dict(binding, boot_id=info["bootId"], sdk_id=binding['sdk_id'] or saved.get('sdkSessionId'))
 
     async def sync_bindings(self, device_id=None):

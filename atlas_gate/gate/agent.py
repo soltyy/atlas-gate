@@ -856,8 +856,13 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None):
     # Revocation blocks further work, not observing/stopping/deleting owned work.
     control = method in ('GET', 'DELETE') or suffix == '/interrupt' or suffix.endswith('/stop')
     _policy(state, device, binding, request, require_model=suffix in ("/steer", "/tools", "/compact"), require_sdk=not control)
+    read_options = {}
+    if method == 'GET' and suffix == '/files' and hasattr(state.nodes, 'file_read_owner'):
+        owner = await state.nodes.file_read_owner(binding['node_id'], binding['local_id'])
+        if owner is not None:
+            read_options['file_read'] = owner
     if not media_read or binding['status'] == 'closed':
-        binding = await state.routing.recover_boot(binding)
+        binding = await state.routing.recover_boot(binding, **read_options)
     if tool_result is not None and tool_result.attachments:
         validate_tool_result(tool_result, await _bound_attachments(state, binding))
     raw = await request.body()
@@ -877,7 +882,8 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None):
     context_order = time.time_ns()
     response = await state.nodes.request(binding["node_id"], method, _path(binding, suffix),
                                          content=raw, params=request.query_params,
-                                         expected_boot=None if media_read and binding['status'] != 'closed' else binding["boot_id"])
+                                         expected_boot=None if media_read and binding['status'] != 'closed' else binding["boot_id"],
+                                         **read_options)
     if method == "GET" and suffix == "/context" and response.status_code == 200:
         if state.context_windows.observe(binding,response.json(),context_order):
             await state.publish_contexts()
@@ -900,7 +906,7 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None):
         sdk_id = binding.get('sdk_id')
         if proof is not None and not sdk_id:
             saved = await state.nodes.request(binding['node_id'], 'GET', _path(binding, '/reconcile'),
-                                              expected_boot=binding['boot_id'])
+                                              expected_boot=binding['boot_id'], **read_options)
             if saved.status_code != 200:
                 raise GateError(409, 'input_recovery_unavailable', 'Привязка файловой сессии не подтверждена')
             metadata = saved.json()
@@ -908,6 +914,11 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None):
                     or metadata.get('bootId') != binding['boot_id']):
                 raise GateError(409, 'input_recovery_mismatch', 'Идентичность файловой сессии не подтверждена')
             sdk_id = metadata.get('sdkSessionId')
+        if read_options:
+            current = state.routing.get(sid, device)
+            if (any(current[k] != binding[k] for k in ('node_id', 'local_id', 'boot_id', 'sdk_alias'))
+                    or current['sdk_id'] != binding['sdk_id'] and current['sdk_id'] != sdk_id):
+                raise GateError(409, 'router_identity_mismatch', 'Привязка каталога изменилась во время чтения')
         validate(proof, binding['local_id'], sdk_id)
         if proof is not None:
             doc['inputRecovery'] = public(proof, binding)
