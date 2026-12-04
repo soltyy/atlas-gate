@@ -55,6 +55,10 @@ async def test_closed_prompt_admission(network, monkeypatch, evidence):
         async with asyncio.timeout(8):
             while not journal.receipt(local, body["id"]):
                 await asyncio.sleep(.01)
+    # A durable receipt can become visible before the producer releases its slot.
+    task = router.state.registry.get(local).task
+    if task is not None:
+        await task
     if evidence == "expired":
         journal.purge(-1)
         assert journal.command(rid)["state"] == "expired"
