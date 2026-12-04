@@ -13,6 +13,17 @@ from atlas_gate.main import create_app
 from atlas_gate.settings import Settings
 
 
+async def reclaim_idle_session(router, local):
+    """Exercise the Router's own idle closure and journal in paired fixtures."""
+    registry = router.state.registry
+    if hasattr(registry, "reclaim_idle"):
+        assert await registry.reclaim_idle(reason="capacity") == [local]
+    else:
+        # Router <= 0.8.45 evicted by age. Only advance its fixture clock.
+        import time
+        assert local in await registry.sweep_idle(time.time() + 7200)
+
+
 @contextlib.asynccontextmanager
 async def serve(app, *, port=0, **options):
     from sse_starlette.sse import AppStatus

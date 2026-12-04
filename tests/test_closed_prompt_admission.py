@@ -1,12 +1,11 @@
 """Exercise the closed-source fence through Gate and the installed Router wire."""
 import asyncio
-import time
 
 import httpx
 import pytest
 
 from atlas_gate.gate.operations import body_sha256
-from .test_network_gate import create, events, network  # noqa: F401
+from .test_network_gate import create, events, network, reclaim_idle_session  # noqa: F401
 
 
 @pytest.mark.parametrize("evidence", ["missing", "future_optin", "legacy024", "future_unsupported", "lost_ack", "expired", "other_key", "other_boot", "unavailable"])
@@ -56,10 +55,14 @@ async def test_closed_prompt_admission(network, monkeypatch, evidence):
         async with asyncio.timeout(8):
             while not journal.receipt(local, body["id"]):
                 await asyncio.sleep(.01)
+    # A durable receipt can become visible before the producer releases its slot.
+    task = router.state.registry.get(local).task
+    if task is not None:
+        await task
     if evidence == "expired":
         journal.purge(-1)
         assert journal.command(rid)["state"] == "expired"
-    assert local in await router.state.registry.sweep_idle(time.time() + 7200)
+    await reclaim_idle_session(router, local)
     await state.routing.sync_bindings()
     assert state.store._one("SELECT status FROM router_bindings WHERE id=?", (sid,))["status"] == "closed"
     initial = state.store._one("SELECT * FROM router_operations WHERE id=?", (rid,))
