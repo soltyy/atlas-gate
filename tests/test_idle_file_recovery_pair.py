@@ -3,7 +3,6 @@ import asyncio
 import base64
 import hashlib
 import sqlite3
-import time
 from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,7 +12,7 @@ import pytest
 
 from atlas_gate.gate.operations import body_sha256
 from atlas_gate.sdk_tools import SdkTools
-from .test_network_gate import events, network, serve  # noqa: F401
+from .test_network_gate import events, network, reclaim_idle_session, serve  # noqa: F401
 
 
 @pytest.mark.parametrize("outcome", ["deliver", "public_delete", "other_boot"])
@@ -110,7 +109,7 @@ async def test_exact_upload_survives_idle_but_missing_prompt_stays_fenced(networ
     assert journal.command(file_id) is journal.command(prompt_id) is None
     assert files.listing(local) == [] and StubBackend.memories[native] == prior_memory
 
-    assert local in await router.state.registry.sweep_idle(time.time() + 7200)
+    await reclaim_idle_session(router, local)
     await gate.routing.sync_bindings()
     status = gate.store._one("SELECT status FROM router_bindings WHERE id=?", (sid,))["status"]
     assert status == "closed", "idle eviction must still close admission for the lost prompt"
