@@ -849,6 +849,20 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
         return response
 
 
+async def _catalog_binding(state, request, device, binding):
+    active = await require_device(request)
+    if (active.device_id, active.org, active.user_id) != (device.device_id, device.org, device.user_id):
+        raise GateError(409, 'router_identity_mismatch', 'Владелец каталога изменился во время чтения')
+    current = state.routing.get(binding['id'], active)
+    if any(current[k] != binding[k] for k in ('node_id', 'local_id', 'boot_id', 'sdk_alias', 'resume_sdk_id', 'route')):
+        raise GateError(409, 'router_identity_mismatch', 'Привязка каталога изменилась во время чтения')
+    _policy(state, active, current, request, require_model=False, require_sdk=False)
+    accepted = json.loads(binding.get('response') or '{}').get('sdkTools') or {}
+    if accepted.get('files') and not org_of(state, active).sdk_tools.files:
+        raise GateError(403, 'policy_denied', 'Файлы SDK больше не разрешены организацией')
+    return current
+
+
 async def _delegate(request, device, sid, method, suffix, *, tool_result=None, prior_file_owner=None):
     state = gate(request)
     media_read = method == 'GET' and (suffix == '/media' or suffix.startswith('/media/'))
@@ -908,20 +922,34 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
                 doc['steering'] = bound_capability(doc['steering'], binding)
         proof = doc.get('inputRecovery')
         sdk_id = binding.get('sdk_id')
-        if proof is not None and not sdk_id:
+        # Background sync can publish the first native ID while /files is in flight.
+        # Confirm it on the same pinned transport even without an inputRecovery proof.
+        observed_id = None
+        if read_options and sdk_id is None and proof is None:
+            observed_id = state.routing.get(sid, device)['sdk_id']
+        if observed_id is not None or (proof is not None and not sdk_id):
             saved = await state.nodes.request(binding['node_id'], 'GET', _path(binding, '/reconcile'),
                                               expected_boot=binding['boot_id'], **read_options)
             if saved.status_code != 200:
                 raise GateError(409, 'input_recovery_unavailable', 'Привязка файловой сессии не подтверждена')
-            metadata = saved.json()
-            if (metadata.get('id') != binding['local_id'] or metadata.get('nodeId') != binding['node_id']
-                    or metadata.get('bootId') != binding['boot_id']):
+            try:
+                metadata = saved.json()
+            except ValueError:
+                metadata = None
+            if (not isinstance(metadata, dict) or metadata.get('id') != binding['local_id']
+                    or metadata.get('nodeId') != binding['node_id'] or metadata.get('bootId') != binding['boot_id']
+                    or not isinstance(metadata.get('sdkSessionId'), str) or not metadata['sdkSessionId']
+                    or (read_options and metadata.get('closed', False) is not False)):
                 raise GateError(409, 'input_recovery_mismatch', 'Идентичность файловой сессии не подтверждена')
-            sdk_id = metadata.get('sdkSessionId')
+            sdk_id = metadata['sdkSessionId']
+            validate(metadata.get('inputRecovery'), binding['local_id'], sdk_id)
+            if (read_options and binding['resume_sdk_id'] and sdk_id != binding['resume_sdk_id']
+                    and json.loads(binding['response'] or '{}').get('resumed') is True):
+                raise GateError(409, 'router_identity_mismatch', 'Возобновлённая история каталога не совпадает')
         if read_options:
-            current = state.routing.get(sid, device)
-            if (any(current[k] != binding[k] for k in ('node_id', 'local_id', 'boot_id', 'sdk_alias'))
-                    or current['sdk_id'] != binding['sdk_id'] and current['sdk_id'] != sdk_id):
+            current = await _catalog_binding(state, request, device, binding)
+            if (current['sdk_id'] not in (binding['sdk_id'], sdk_id)
+                    or observed_id is not None and (sdk_id != observed_id or current['sdk_id'] != observed_id)):
                 raise GateError(409, 'router_identity_mismatch', 'Привязка каталога изменилась во время чтения')
         validate(proof, binding['local_id'], sdk_id)
         if proof is not None:
