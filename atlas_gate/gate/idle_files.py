@@ -160,6 +160,26 @@ def _tombstone(binding, command_id=None, *, required=True):
 _REVOKE = 'UPDATE router_bindings SET idle_file_revoke=? WHERE id=? AND idle_file_revoke IS NULL'
 
 
+def pin_withdrawal(db, binding, device, command, *, keyed):
+    """Pin the one DELETE and fence uploads in the operation admission transaction."""
+    row = db.execute('SELECT * FROM router_bindings WHERE id=?', (binding['id'],)).fetchone()
+    if (not row or row['device_id'] != device.device_id or row['org'] != device.org
+            or row['status'] not in ('ready', 'closed')
+            or any(row[k] != binding[k] for k in ('node_id', 'boot_id', 'local_id'))):
+        raise GateError(409, 'router_identity_mismatch', 'Привязка закрываемой сессии изменилась')
+    target = json.loads(row['idle_file_revoke'] or '{}')
+    if target.get('required'):
+        if any(target[k] != row[k] for k in ('node_id', 'boot_id', 'local_id')):
+            raise GateError(409, 'router_identity_mismatch', 'Отзыв закреплён за прежним запуском Router')
+        if keyed and command != target['command']:
+            raise GateError(409, 'idempotency_conflict', 'Закрытие уже зарегистрировано с другим ключом',
+                            command_id=target['command'])
+        return target['command']
+    db.execute('UPDATE router_bindings SET idle_file_revoke=? WHERE id=?',
+               (_tombstone(binding, command), binding['id']))
+    return command
+
+
 def revoke_locally(store, binding, command_id=None, *, required=True):
     store._exec(_REVOKE, (_tombstone(binding, command_id, required=required), binding['id']))
 
@@ -207,11 +227,25 @@ async def revoke_remote(store, nodes, binding):
     target = json.loads(row['idle_file_revoke'])
     if target.get('settled') is True:
         return True
+    # Discovery changes eligibility only. A new boot cannot acknowledge the
+    # previous process's withdrawal or lift the local upload fence.
+    if hasattr(nodes, 'snapshots'):
+        info = nodes.snapshots.get(target['node_id']) or await nodes.probe(target['node_id'])
+        if not info or not target['boot_id'] or info.get('bootId') != target['boot_id']:
+            return False
     # Stable for all close paths and repeat attempts after a Gate restart.
     response = await nodes.request(target['node_id'], 'DELETE', _session_path(target),
                                    expected_boot=target['boot_id'], request_id=target['command'])
     doc = response.json() if response.status_code == 200 else None
     settled = isinstance(doc, dict) and doc.get('ok') is True
+    if settled:
+        # The background worker can receive the original ACK after the client
+        # disconnected. Never assign it to legacy duplicates or overwrite a receipt.
+        store._exec("""UPDATE router_operations SET state='complete',status=200,response=?
+            WHERE id=? AND device_id=? AND session_id=? AND node_id=? AND boot_id=?
+              AND method='DELETE' AND path=? AND turn_id IS NULL AND state IN ('prepared','unknown')""",
+            (response.text, target['command'], binding['device_id'], binding['id'],
+             target['node_id'], target['boot_id'], _session_path(target)))
     if response.status_code == 404 and not has_scoped_operation(store, binding['id']):
         # A legacy closed SID can return 404 on DELETE. Confirm its closed
         # journal and absence of an idle grant on the original authenticated boot.

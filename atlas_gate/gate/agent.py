@@ -1300,13 +1300,20 @@ async def agent_delete(sid: str, request: Request, device: Device = Depends(requ
         await _check_close(state, sid)
         raw = await request.body()
         op, _ = state.operations.begin(device, binding, 'DELETE', _path(binding), json.loads(raw) if raw else {},
-                                       request.headers.get('idempotency-key'))
-        idle_files.revoke_locally(state.store, binding, op['id'])
+                                       request.headers.get('idempotency-key'), withdrawal=True)
         async with state.operations.delivery_lock('idle-file:' + sid):
-            if not await idle_files.revoke_remote(state.store, state.nodes, binding):
-                raise GateError(503, 'command_outcome_unknown', 'Отзыв файловой сессии ожидает подтверждения Router')
-            state.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (sid,))
             import httpx
+            current = state.store._one('SELECT * FROM router_operations WHERE id=?', (op['id'],))
+            if current['state'] == 'complete' and current['status'] >= 400:
+                return _operation_response(httpx.Response(current['status'], content=current['response'].encode()), current)
+            if not await idle_files.revoke_remote(state.store, state.nodes, binding):
+                raise GateError(503, 'command_outcome_unknown', 'Отзыв файловой сессии ожидает подтверждения Router',
+                                command_id=op['id'])
+            state.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (sid,))
+            current = state.store._one('SELECT * FROM router_operations WHERE id=?', (op['id'],))
+            if current['state'] == 'complete':
+                return _operation_response(httpx.Response(current['status'], content=current['response'].encode()), current)
+            # Legacy 404 with corroborating closed metadata, or a settled outbox.
             response = httpx.Response(200, json={'ok': True})
             state.operations.complete(op['id'], response)
             return _operation_response(response, op)

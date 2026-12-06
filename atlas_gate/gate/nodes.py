@@ -467,6 +467,10 @@ class Nodes:
                                      method=method, path=path, reason='identity_unconfirmed',
                                      retryable=self.probe_retryable(node_id),
                                      diagnostics=failure.diagnostics() if failure else None)
+        if (method == "DELETE" and expected_boot and info["bootId"] != expected_boot
+                and len(journal_path) == 4 and journal_path[:3] == ["", "v1", "sessions"]):
+            # The refresh above may have superseded the withdrawal worker's snapshot.
+            raise GateError(409, "router_identity_mismatch", "Закрытие закреплено за прежним запуском Router")
         upload = method == "POST" and UPLOAD.fullmatch(path)
         if method == "GET" and TURN_EVENTS.fullmatch(path) and node_id in self.event_clients:
             client = self.event_clients[node_id]

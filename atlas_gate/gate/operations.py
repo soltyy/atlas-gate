@@ -271,7 +271,7 @@ class Operations:
             raise GateError(422, 'invalid_request', 'request_id должен содержать 1..200 знаков')
         return hashlib.sha256((device.device_id + ':' + request_id).encode()).hexdigest()
 
-    def begin(self, device, binding, method, path, body, request_id=None, turn_id=None, quota_day=None, quota_limit=None, nodes=None, validate_new=None, body_digest=None, steer=None, *, keyed_file=False, file_scope=None):
+    def begin(self, device, binding, method, path, body, request_id=None, turn_id=None, quota_day=None, quota_limit=None, nodes=None, validate_new=None, body_digest=None, steer=None, *, keyed_file=False, file_scope=None, withdrawal=False):
         # Ходы имеют стабильный ID протокола, поэтому даже старый клиент не запускает дубль prompt.
         rid = request_id or (f"prompt:{binding['id']}:{turn_id}" if turn_id else str(uuid.uuid4()))
         rid = self.key(device, rid)
@@ -283,8 +283,14 @@ class Operations:
             db = self.store._db
             db.execute("BEGIN IMMEDIATE")
             try:
+                if withdrawal:
+                    from .idle_files import pin_withdrawal
+                    rid = pin_withdrawal(db, binding, device, rid, keyed=bool(request_id))
                 old = db.execute('SELECT * FROM router_operations WHERE id=?', (rid,)).fetchone()
                 if old:
+                    if withdrawal and (old['device_id'], old['node_id'], old['boot_id']) != (
+                            device.device_id, binding['node_id'], binding['boot_id']):
+                        raise GateError(409, 'idempotency_conflict', 'Владелец команды закрытия изменился')
                     if (old['fingerprint'] != fingerprint or old['session_id'] != binding['id'] or
                             (body_digest and old['body_sha256'] and body_digest != old['body_sha256'])):
                         raise GateError(409, 'idempotency_conflict', 'request_id использован с другими параметрами')
@@ -488,7 +494,14 @@ class Operations:
         # A closed session and an accounted terminal on the exact source turn
         # stop background polling of a confirmed unknown projection. The original
         # receipt, explicit GET and later steer_absorbed evidence remain usable.
+        # Defer pinned session closes until discovery confirms their original
+        # Router process. Filter in SQLite before loading large legacy queues.
+        # File DELETEs, other commands and explicit receipt reads are unaffected.
+        boots = {node: info.get('bootId') for node, info in getattr(nodes, 'snapshots', {}).items()}
         rows = self.store._all("""SELECT o.* FROM router_operations o WHERE o.state IN ('prepared','unknown')
+                AND NOT (o.method='DELETE' AND o.turn_id IS NULL AND NULLIF(o.boot_id,'') IS NOT NULL
+                    AND o.path GLOB '/v1/sessions/?*' AND o.path NOT GLOB '/v1/sessions/*/*'
+                    AND NOT EXISTS (SELECT 1 FROM json_each(?) p WHERE p.key=o.node_id AND p.value=o.boot_id))
             UNION ALL SELECT o.* FROM router_operations o WHERE o.state NOT IN ('prepared','unknown')
                 AND o.steer IS NOT NULL AND json_extract(o.steer,'$.state') IN ('accepted','unknown')
                 AND NOT EXISTS (
@@ -500,8 +513,12 @@ class Operations:
                       AND prompt.turn_id=json_extract(o.steer,'$.turnId') AND prompt.path='/v1/sessions/'||b.local_id||'/prompt'
                       AND prompt.finished=1 AND prompt.accounted=1 AND o.state='complete' AND o.status=200
                       AND json_extract(o.steer,'$.state')='unknown' AND json_extract(o.steer,'$._lookupUnknown')=1
-                )""")
+                )""", (json.dumps(boots),))
         for row in rows:
+            if (row['method'] == 'DELETE' and row['turn_id'] is None and row['boot_id']
+                    and row['path'].startswith('/v1/sessions/') and row['path'].count('/') == 3
+                    and getattr(nodes, 'snapshots', {}).get(row['node_id'], {}).get('bootId') != row['boot_id']):
+                continue  # Discovery may have changed while awaiting another receipt.
             try:
                 # Новое boot допускается только при чтении журнала, не исполнении старой команды.
                 response = await nodes.request(row["node_id"], "GET", "/v1/commands/" + row["id"])
