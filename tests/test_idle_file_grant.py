@@ -1,9 +1,11 @@
 """A physical idle close between operation registration and the first Router POST."""
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from atlas_gate.gate.idle_files import reconcile_revocations
 from atlas_gate.gate.operations import body_sha256
 from atlas_gate.sdk_tools import SdkTools
 from .test_discovery import configured  # noqa: F401
@@ -50,7 +52,8 @@ async def idle_source(upload_case, monkeypatch):
             peer.deletes.append(request.headers['Idempotency-Key'])
             if peer.revoke_status == 200:
                 peer.proof = None
-            return httpx.Response(peer.revoke_status, json={'ok': peer.revoke_status == 200})
+            return httpx.Response(peer.revoke_status, json={'ok': peer.revoke_status == 200,
+                                  **getattr(peer, 'close_ack_fields', {})})
         return control(request)
 
     # httpx.MockTransport captures the bound handler when attach() constructs it.
@@ -115,10 +118,105 @@ async def test_unavailable_delete_fences_immediately_and_retries_original_comman
     assert 'idleFileRecovery' not in (await lookup(client)).json()
 
 
+async def test_session_close_rechecks_boot_after_transport_refresh(idle_source):
+    client, gate, peer = idle_source
+    peer.closed = True
+    await gate.routing.sync_bindings()
+    peer.revoke_status = 503
+    assert (await client.delete(URL)).status_code == 503
+    gate.nodes.snapshots[NODE]['observed'] = float('-inf')
+    peer.boot = 'replacement'
+    peer.deletes.clear()
+    await reconcile_revocations(gate)
+    assert gate.nodes.snapshots[NODE]['bootId'] == peer.boot
+    assert peer.deletes == []
+
+
+async def test_unkeyed_session_delete_retries_one_original_operation(idle_source):
+    client, gate, peer = idle_source
+    peer.closed = True
+    await gate.routing.sync_bindings()
+    peer.revoke_status = 503
+    for _ in range(3):
+        assert (await client.delete(URL)).status_code == 503
+
+    command = peer.deletes[0]
+    assert gate.store._all("SELECT id FROM router_operations WHERE method='DELETE'") == [{'id': command}]
+    peer.revoke_status = 200
+    peer.close_ack_fields = {'settled': True}
+    retry = await client.delete(URL)
+    assert retry.status_code == 200 and retry.json() == {'ok': True, 'settled': True}
+    assert retry.headers['X-Atlas-Command-Id'] == command
+    assert set(peer.deletes) == {command}
+    assert gate.store._all("SELECT id,state FROM router_operations WHERE method='DELETE'") == [
+        {'id': command, 'state': 'complete'}]
+
+
+async def test_old_boot_session_deletes_stay_fenced_without_background_traffic(idle_source):
+    client, gate, peer = idle_source
+    peer.closed = True
+    await gate.routing.sync_bindings()
+    peer.revoke_status = 503
+    assert (await client.delete(URL, headers={'Idempotency-Key': 'original-close'})).status_code == 503
+    command = peer.deletes[0]
+    binding = gate.store._one('SELECT * FROM router_bindings WHERE id=?', (SID,))
+    tombstone = json.loads(binding['idle_file_revoke'])
+    assert tombstone['command'] == command and tombstone['required'] and not tombstone.get('settled')
+
+    # Gate used to allocate a fresh key on each retry even though only the
+    # original command could be dispatched. Preserve their individual receipts.
+    owner = SimpleNamespace(device_id=binding['device_id'], org=binding['org'])
+    for key in ('duplicate-a', 'duplicate-b'):
+        gate.operations.begin(owner, binding, 'DELETE', '/v1/sessions/local', {}, key)
+    rows = "SELECT * FROM router_operations WHERE method='DELETE' AND path='/v1/sessions/local' ORDER BY id"
+    before = gate.store._all(rows)
+    assert len(before) == 3 and all(row['state'] in ('prepared', 'unknown') for row in before)
+    file_delete, _ = gate.operations.begin(owner, binding, 'DELETE', PATH + '/' + ACK['files'][0]['id'], {}, 'file')
+
+    peer.boot = 'replacement-boot'
+    assert (await gate.nodes.probe(NODE))['bootId'] == peer.boot
+    peer.revoke_status = 200
+    peer.lookups.clear()
+    peer.deletes.clear()
+    assert (await client.delete(URL)).status_code == 503
+    for key in ('duplicate-a', 'fresh-key'):
+        assert (await client.delete(URL, headers={'Idempotency-Key': key})).status_code == 409
+
+    # Even if the new boot advertises the same live local SID, binding
+    # synchronization must not bypass the required original withdrawal.
+    peer.closed = False
+    gate.store._exec("UPDATE router_bindings SET status='closing' WHERE id=?", (SID,))
+    for _ in range(3):
+        await gate.routing.sync_bindings()
+        await gate.operations.reconcile(gate.nodes)
+        await reconcile_revocations(gate)
+    assert set(peer.lookups) == {file_delete['id']}
+    assert not peer.deletes and peer.proof is not None
+    assert gate.store._all(rows) == before
+    current = gate.store._one('SELECT idle_file_revoke FROM router_bindings WHERE id=?', (SID,))
+    assert json.loads(current['idle_file_revoke']) == tombstone
+
+    # The owner can still ask about the exact historical command.
+    observed = await client.get(URL + '/commands', params={'requestId': 'duplicate-a'})
+    assert observed.status_code == 202 and observed.json()['state'] == 'pending'
+    assert observed.json()['commandId'] == gate.operations.key(owner, 'duplicate-a')
+    assert not peer.deletes
+
+    # When the original owner is reachable again, settle only its actual DELETE.
+    peer.closed = True
+    peer.boot = BOOT
+    assert (await gate.nodes.probe(NODE))['bootId'] == BOOT
+    await reconcile_revocations(gate)
+    await reconcile_revocations(gate)
+    assert peer.deletes == [command] and peer.proof is None
+    observed = await client.get(URL + '/commands', params={'requestId': 'original-close'})
+    assert observed.status_code == 200 and observed.json() == {'ok': True}
+    assert observed.headers['X-Atlas-Command-Id'] == command
+    assert [r for r in gate.store._all(rows) if r['id'] != command] == [r for r in before if r['id'] != command]
+
+
 @pytest.mark.parametrize('device_revoke', [False, True])
 async def test_unused_idle_grant_revoked_even_if_gate_never_cached_it(idle_source, device_revoke):
-    from atlas_gate.gate.idle_files import reconcile_revocations
-
     client, gate, peer = idle_source
     peer.closed = True
     await gate.routing.sync_bindings()

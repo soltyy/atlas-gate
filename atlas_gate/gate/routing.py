@@ -542,6 +542,9 @@ class Routing:
                     validate(saved.get('inputRecovery'), binding['local_id'], saved['sdkSessionId'])
                     self.store._exec("UPDATE router_bindings SET sdk_id=? WHERE id=?", (saved["sdkSessionId"], binding["id"]))
                 if binding["status"] == "closing" or binding["revoked_at"] is not None:
+                    current = self.store._one("SELECT idle_file_revoke FROM router_bindings WHERE id=?", (binding["id"],))
+                    if current and json.loads(current["idle_file_revoke"] or "{}").get("required"):
+                        continue  # The pinned withdrawal worker owns this DELETE, including its boot and key.
                     closed = await self.nodes.request(binding["node_id"], "DELETE", "/v1/sessions/" + binding["local_id"], expected_boot=saved["bootId"], request_id="revoke:" + binding["device_id"] + ":" + binding["id"])
                     if closed.status_code < 400 or closed.status_code == 404:
                         self.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (binding["id"],))
