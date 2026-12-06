@@ -177,6 +177,8 @@ class Nodes:
         self._file_probes: set[asyncio.Task] = set()
         self._probes: dict[str, asyncio.Task] = {}
         self.snapshots: dict[str, dict] = {}
+        # Background-only observations, never receipts or authority to dispatch.
+        self.historical_misses: dict[str, object] = {}
         self.probe_errors: dict[str, str] = {}
         self._probe_failures: dict[str, ProbeFailure] = {}
         self.cooldown: dict[str, float] = {}
@@ -437,6 +439,8 @@ class Nodes:
         # The durable command journal is independent of SDK discovery. Connector
         # transports keep their own incoming-poll and capability verification.
         journal_path = path.split("/")
+        if method != "GET" and request_id:
+            self.historical_misses.pop(request_id, None)
         client = self.clients[node_id]
         direct_http = node.transport == "direct" and not isinstance(client, ChannelClient)
         journal = (direct_http and method == "GET" and len(journal_path) == 4
@@ -590,6 +594,15 @@ class Nodes:
                 if not valid:
                     raise GateError(503, "command_outcome_unknown", "Router не подтвердил источник квитанции",
                                     node_id=node_id)
+                rid = unquote(journal_path[3])
+                if response.status_code == 404:
+                    response.extensions['atlas_journal_miss'] = (rid, node_id, info["bootId"])
+                    if self.snapshots.get(node_id, {}).get('bootId') != info['bootId']:
+                        self.historical_misses.pop(rid, None)
+                else:
+                    # Explicit reads (including pending) supersede an older negative
+                    # observation, even if its background request is still in flight.
+                    self.historical_misses.pop(rid, None)
         if response.status_code == 429 and "capacity_exceeded" not in response.text:
             self.observe_event(node_id, {"type": "rate_limit", "observationId": request_id or str(time.time_ns())})
         if response.status_code == 409 and "command_outcome_unknown" in response.text:

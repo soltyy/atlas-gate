@@ -39,6 +39,30 @@ def legacy_tools_not_sent(op):
         return False
 
 
+def _historical_scope(row, nodes):
+    """Only a different verified process can make repeated historical reads redundant."""
+    if (row['state'] != 'unknown' or row['method'] != 'POST' or row['steer']
+            or not row['source_local'] or row['source_status'] not in ('ready', 'closed')):
+        return None
+    prefix = '/v1/sessions/' + quote(row['source_local'], safe='') + '/'
+    if row['path'] not in (prefix + 'prompt', prefix + 'files', prefix + 'tool_result'):
+        return None
+    boot = row['boot_id']
+    if boot is None and row['source_status'] == 'closed' and row['path'] == prefix + 'tool_result':
+        # Early tool results lack a pin. Only the exact closed transport qualifies.
+        boot = row['source_boot']
+    node = row['node_id']
+    current = nodes.snapshots.get(node, {}).get('bootId')
+    if not current or not boot or not row['source_boot'] or current == boot:
+        return None
+    # The source binding can advance after recovery. Its boot does not
+    # supersede an explicit pin on the historical operation.
+    return ((row['id'], node, current), nodes.clients.get(node), row['device_id'], row['session_id'],
+            row['path'], row['turn_id'], row['fingerprint'], row['boot_id'], row['source_boot'],
+            row['source_org'], row['source_sdk'], row['source_status'],
+            row['status'], row['finished'], row['accounted'], row['created'])
+
+
 class Operations:
     def __init__(self, store):
         self.store = store
@@ -498,11 +522,15 @@ class Operations:
         # Router process. Filter in SQLite before loading large legacy queues.
         # File DELETEs, other commands and explicit receipt reads are unaffected.
         boots = {node: info.get('bootId') for node, info in getattr(nodes, 'snapshots', {}).items()}
-        rows = self.store._all("""SELECT o.* FROM router_operations o WHERE o.state IN ('prepared','unknown')
+        rows = self.store._all("""SELECT o.*, b.local_id source_local, b.boot_id source_boot,
+                b.status source_status, b.org source_org, b.sdk_id source_sdk
+            FROM router_operations o LEFT JOIN router_bindings b ON o.state='unknown' AND b.id=o.session_id
+                AND b.node_id=o.node_id AND b.device_id=o.device_id
+            WHERE o.state IN ('prepared','unknown')
                 AND NOT (o.method='DELETE' AND o.turn_id IS NULL AND NULLIF(o.boot_id,'') IS NOT NULL
                     AND o.path GLOB '/v1/sessions/?*' AND o.path NOT GLOB '/v1/sessions/*/*'
                     AND NOT EXISTS (SELECT 1 FROM json_each(?) p WHERE p.key=o.node_id AND p.value=o.boot_id))
-            UNION ALL SELECT o.* FROM router_operations o WHERE o.state NOT IN ('prepared','unknown')
+            UNION ALL SELECT o.*,NULL,NULL,NULL,NULL,NULL FROM router_operations o WHERE o.state NOT IN ('prepared','unknown')
                 AND o.steer IS NOT NULL AND json_extract(o.steer,'$.state') IN ('accepted','unknown')
                 AND NOT EXISTS (
                     SELECT 1 FROM router_bindings b JOIN router_operations prompt ON prompt.session_id=b.id
@@ -514,14 +542,29 @@ class Operations:
                       AND prompt.finished=1 AND prompt.accounted=1 AND o.state='complete' AND o.status=200
                       AND json_extract(o.steer,'$.state')='unknown' AND json_extract(o.steer,'$._lookupUnknown')=1
                 )""", (json.dumps(boots),))
+        misses = getattr(nodes, 'historical_misses', {})
+        for rid in misses.keys() - {r['id'] for r in rows if r['state'] == 'unknown'}:
+            del misses[rid]
         for row in rows:
             if (row['method'] == 'DELETE' and row['turn_id'] is None and row['boot_id']
                     and row['path'].startswith('/v1/sessions/') and row['path'].count('/') == 3
                     and getattr(nodes, 'snapshots', {}).get(row['node_id'], {}).get('bootId') != row['boot_id']):
                 continue  # Discovery may have changed while awaiting another receipt.
+            rid = row['id']
+            scope = _historical_scope(row, nodes) if hasattr(nodes, 'historical_misses') else None
+            if scope is not None and misses.get(rid) == scope:
+                continue
+            ticket = object()
+            if scope is not None:
+                misses[rid] = ticket
+            else:
+                misses.pop(rid, None)
             try:
                 # Новое boot допускается только при чтении журнала, не исполнении старой команды.
                 response = await nodes.request(row["node_id"], "GET", "/v1/commands/" + row["id"])
+                if (scope is not None and response.status_code == 404 and misses.get(rid) is ticket
+                        and response.extensions.get('atlas_journal_miss') == scope[0]):
+                    misses[rid] = scope
                 if response.status_code != 200:
                     continue
                 from .receipts import completed_response, file_upload_path
@@ -533,3 +576,6 @@ class Operations:
                     self.complete(row['id'], confirmed, steer_receipt=saved.get('steer'))
             except (GateError, ValueError, KeyError, TypeError):
                 continue
+            finally:
+                if misses.get(rid) is ticket:
+                    del misses[rid]
