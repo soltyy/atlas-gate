@@ -34,12 +34,38 @@ data-class проверяются и при повторе, и при чтени
 | POST /tool_result | Явный key; legacy default tool-result:GateSid:callId | ACK доставки + receipt; инструмент в клиенте второй раз не исполняется |
 | POST /compact | Явный key; Prefer:respond-async рекомендуется | 202 commandId → GET receipt. Legacy POST ждёт итог. Обрыв HTTP/connector не отменяет inference |
 | POST /tools, /steer, /interrupt, /tasks/{id}/stop; DELETE files/documents/session | Явный key | ACK/terminal response + receipt. На другой логический Stop нужен новый key; старый ACK не отменяет новый ход |
+| POST /turns/{turnId}/stop | Сохранённый ключ Stop, тело `{}`, исходные публичный SID и turnId | При `turnScopedStop.supported=true` Gate и Router привязывают доставку к конкретному ходу и запуску Router. |
 
 Без явного ключа прочие legacy изменения получают случайный ID Gate: совместимость
 одного вызова сохранена, но потерянный ACK не позволяет клиенту восстановить key
 догадкой. Для безопасных повторов новый клиент обязан назначать ключ сам.
 
 ## Чтение квитанции без повторной отправки
+
+С Gate 0.4.60 обычный GET хода или `/sdk-tools` включает поле
+`turnScopedStop: {"version":1,"supported":true|false}`. Gate проверяет объявленные
+возможности привязанного Router для конкретного boot. Клиент сохраняет ключ
+Stop вместе с владельцем и целевым ходом до отправки. После обрыва он читает
+команду по ключу на прежней публичной сессии. Если старый Stop вообще не дошёл
+до Gate, авторизованный GET по ключу выдаёт 404 с `X-Atlas-Command-Lookup: absent`.
+Этот признак относится только к данным устройству, SID и моменту чтения.
+Клиент может доставить `POST /turns/{turnId}/stop` с исходным ключом и пустым
+JSON-объектом. У зарегистрированного legacy `/interrupt` другой fingerprint:
+409 `idempotency_conflict` требует наблюдать первоначальную команду. Та же защита
+срабатывает, если legacy-запрос приходит после регистрации адресного Stop.
+
+При 200 POST и GET команды возвращают одинаковую квитанцию со свойствами
+`version`, `nodeId`, `bootId`, `sessionId` (публичный SID), `turnId`,
+`requestId` (значение `X-Atlas-Command-Id`), `ok`, `settled`, `closedCalls`,
+`terminalSeq` и `terminalState`. Итог хода читается из его собственного журнала.
+При 409 `turn_stop_not_current`, `turn_stop_in_progress`,
+`turn_stop_native_owner_unconfirmed` или `turn_stop_requires_reconciliation`
+клиент сохраняет ответ команды и сверяет исходный ход. Последний код допускает
+частично выполненное прерывание. При отсутствии
+доказательства о закрытии конкретного callback клиент сохраняет прежний checkpoint.
+Возобновить доставку зарегистрированного адресного Stop после потери первого POST
+можно только по подтверждённому отсутствию команды на прежнем экземпляре Router.
+После смены boot Gate читает квитанцию, закреплённую за первоначальным владельцем.
 
 ```
 GET .../{sid}/commands/{commandId}

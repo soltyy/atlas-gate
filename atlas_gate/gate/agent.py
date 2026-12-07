@@ -22,7 +22,7 @@ from .attachments import node_attachments, validate_prompt, validate_tool_result
 from .reasoning import model_policy, validate_new_prompt
 from .operations import body_sha256, legacy_tools_not_sent, tool_result_not_sent
 from .receipts import file_upload_path
-from . import idle_files
+from . import idle_files, turn_stop
 from .token_usage import accountable_terminal
 from .turn_feed import TurnFeed, feed_key, stream_pages
 
@@ -77,6 +77,8 @@ def _response(response):
                 code = "session_suspended"
             elif str(detail) == "router_identity_mismatch":
                 code = "router_identity_mismatch"
+            elif detail in turn_stop.REJECTIONS:
+                code = detail
             elif str(detail).startswith('resume_unavailable'):
                 code = 'sdk_session_recovery_unavailable'
             elif isinstance(detail, str) and detail.startswith('adaptive_file'):
@@ -445,7 +447,7 @@ async def _bound_attachments(state, binding):
     return dict(caps, toolResultImages=False) if caps is not None else None
 
 
-def _file_command_missing(response, op):
+def _attributed_command_missing(response, op):
     if response.status_code != 404 or response.json() != {'detail': 'command_not_found'}:
         return False
     identity = tuple(response.headers.get(k) for k in ('X-Atlas-Journal-Read', 'X-Atlas-Node', 'X-Atlas-Boot'))
@@ -474,14 +476,15 @@ async def _control_receipt(state, op):
                 current['receiptState'] = saved.get('state', 'unknown') if isinstance(saved, dict) else 'malformed'
                 if current.get('steer') and isinstance(saved, dict) and saved.get('steer') is not None:
                     state.operations.observe_steer(op['id'], saved['steer'])
-                confirmed = completed_response(saved, op['id'], require_id=file_upload_path(op['method'], op['path']))
+                confirmed = completed_response(saved, op['id'], require_id=file_upload_path(op['method'], op['path']),
+                                               operation=op)
                 if confirmed is not None:
                     state.operations.complete(op['id'], confirmed, steer_receipt=saved.get('steer'))
                     current = state.store._one('SELECT * FROM router_operations WHERE id=?', (op['id'],))
                 elif current['receiptState'] == 'complete':
                     current['receiptState'] = 'malformed'
-            elif response.status_code == 404 and (not file_upload_path(current['method'], current['path']) or
-                                                   _file_command_missing(response, current)):
+            elif response.status_code == 404 and (not (file_upload_path(current['method'], current['path']) or turn_stop.owner(op))
+                                                   or _attributed_command_missing(response, current)):
                 current['receiptState'] = 'missing'
         except (GateError, ValueError, KeyError, TypeError):
             pass
@@ -564,6 +567,12 @@ async def _read_command_receipt(sid, command_id, request, device, *, request_key
                                  (command_id, device.device_id, device.org, sid))
         if sealed:
             return _admission_negative(json.loads(sealed['response']))
+        if request_key and not state.store._one(
+                'SELECT id FROM router_operations WHERE id=? UNION SELECT id FROM router_admission_fences WHERE id=?',
+                (command_id, command_id)):
+            from .errors import error_response
+            return error_response(404, 'not_found', 'команда не найдена',
+                                  headers={'X-Atlas-Command-Lookup': 'absent', 'Cache-Control': 'private, no-store'})
         raise GateError(404, "not_found", "команда не найдена")
     from .steering import CONTRACT_HEADER, TARGET_HEADER
     if request.headers.get(CONTRACT_HEADER) is not None or request.headers.get(TARGET_HEADER) is not None:
@@ -717,6 +726,13 @@ def _tool_result_pending(op):
 
 
 async def _public_operation(state, binding, op, response, *, lookup=False):
+    stop_owner = turn_stop.owner(op)
+    if stop_owner and response.status_code == 200:
+        import httpx
+        reply = response.json()
+        if not turn_stop.settled(reply, stop_owner):
+            raise _tool_result_pending(op)
+        response = httpx.Response(200, json=dict(reply, sessionId=op['session_id']))
     if file_upload_path(op['method'], op['path']):
         try:
             doc = response.json()
@@ -746,6 +762,7 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
         fresh = fresh and op["state"] == "prepared"
         file_preflight = file_upload and op['file_preflight'] is not None
         record_file_refusal = False
+        stop_owner = turn_stop.owner(op)
         if op["state"] == "complete" and not not_sent:
             if op.get('steer'):
                 op = await _control_receipt(state, op)
@@ -758,14 +775,14 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
                     saved = receipt.json()
                     if op.get('steer') and isinstance(saved, dict) and saved.get('steer') is not None:
                         state.operations.observe_steer(op['id'], saved['steer'])
-                    response = completed_response(saved, op['id'], require_id=file_upload)
+                    response = completed_response(saved, op['id'], require_id=file_upload, operation=op)
                     if response is not None:
                         state.operations.complete(op["id"], response, steer_receipt=saved.get('steer'))
                         return response
                     raise _tool_result_pending(op)
                 if receipt.status_code != 404:
                     raise _tool_result_pending(op)
-                if file_upload and not _file_command_missing(receipt, op):
+                if (file_upload or stop_owner) and not _attributed_command_missing(receipt, op):
                     raise _tool_result_pending(op)
                 if (op.get('steer') or op['path'].endswith('/interrupt')
                         or (not_sent and tool_result_turn is None)):
@@ -781,12 +798,21 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
                         or binding["boot_id"] != op["boot_id"]
                         or "durable_commands" not in info.get("capabilities", [])):
                     raise _tool_result_pending(op)
+                if stop_owner and not turn_stop.supported(state.nodes, binding):
+                    raise _tool_result_pending(op)
                 if tool_result_turn is not None:
                     proof = await _tool_recovery_state(state, binding, op, tool_result_turn, json.loads(raw)["callId"])
                     if not (proof and proof.get("waiting") is True and proof.get("retryAllowed") is True
                             and proof.get("commandState") == "missing"):
                         raise _tool_result_pending(op)
             extra = {"tool_result_turn": tool_result_turn} if tool_result_turn is not None else {}
+            if stop_owner and not state.store._one(
+                    "SELECT 1 FROM router_bindings b JOIN devices d ON d.device_id=b.device_id AND d.org=b.org"
+                    " WHERE b.id=? AND b.status='ready' AND b.device_id=? AND b.node_id=? AND b.boot_id=?"
+                    " AND b.local_id=? AND d.revoked_at IS NULL",
+                    (op['session_id'], op['device_id'], op['node_id'], op['boot_id'], stop_owner['sessionId'])):
+                # The receipt lookup may have yielded while the binding was closed or the owner revoked.
+                raise _tool_result_pending(op)
             if op['path'].endswith('/prompt') or (not fresh and op['path'].endswith('/tools')):
                 source = state.store._one('SELECT status FROM router_bindings WHERE id=?', (op['session_id'],))
                 if not source or source['status'] != 'ready':
@@ -811,6 +837,9 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
                 binding["node_id"], op['method'], op["path"], content=raw, params=params,
                 expected_boot=op["boot_id"] or binding["boot_id"], request_id=op["id"], **extra)
         except GateError as failed:
+            if stop_owner:
+                state.operations.unknown(op['id'])
+                raise _tool_result_pending(op) from failed
             if record_file_refusal and isinstance(failed, GateFreshNodeError):
                 refused = httpx.Response(503, json={'error': {'code': failed.code,
                     'message': failed.message, 'deliveryState': 'not_sent'}})
@@ -842,6 +871,8 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
             state.operations.unknown(op["id"])
             raise _tool_result_pending(op) from failed
         try:
+            if stop_owner and not turn_stop.definitive(response.status_code, response.json(), stop_owner):
+                raise ValueError('unconfirmed scoped Stop receipt')
             state.operations.complete(op["id"], response)
         except (ValueError, KeyError, TypeError, AttributeError) as failed:
             state.operations.unknown(op['id'])
@@ -908,6 +939,8 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
     if method == 'GET' and suffix in ('/files', '/sdk-tools') and response.status_code == 200:
         from .input_recovery import validate, public
         doc = response.json()
+        if suffix == '/sdk-tools':
+            doc['turnScopedStop'] = {'version': 1, 'supported': turn_stop.supported(state.nodes, binding)}
         if suffix == '/sdk-tools' and 'questionAnswers' in doc:
             from .question_answers import capability as question_capability, negotiate as negotiate_questions
             doc['questionAnswers'] = (question_capability(doc['questionAnswers'], binding)
@@ -1107,6 +1140,46 @@ async def tool_result_recovery(sid: str, turn_id: str, callId: str, bodySha256: 
                         headers={"Cache-Control": "private, no-store"})
 
 
+@router.post("/harness/agent/sessions/{sid}/turns/{turn_id}/stop")
+async def agent_turn_stop(sid: str, turn_id: str, request: Request, device: Device = Depends(require_device)):
+    state = gate(request)
+    binding = state.routing.get(sid, device)
+    _policy(state, device, binding, request, require_model=False, require_sdk=False)
+    key = request.headers.get('idempotency-key')
+    if not key or not key.strip() or len(key) > 200:
+        raise GateError(400, 'invalid_request', 'Требуется исходный Idempotency-Key Stop')
+    if (turn_id in ('.', '..') or len(turn_id) > 200 or any(c in turn_id for c in ('/', '\\', '%'))
+            or request.query_params):
+        raise GateError(400, 'invalid_request', 'Некорректный адрес Stop')
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if body != {}:
+        raise GateError(400, 'invalid_request', 'Адресный Stop принимает пустой объект')
+
+    if state.nodes.revoked(binding['node_id']):
+        raise GateError(503, 'node_unavailable', 'Router отозван')
+
+    def validate_owner():
+        if not turn_stop.supported(state.nodes, binding):
+            raise GateError(409, 'turn_stop_unsupported', 'Router не подтвердил адресный Stop для этой сессии')
+        # A recovered public binding may now have a different Router boot. A
+        # Stop is admitted only on the physical owner that admitted this turn.
+        if not state.store._db.execute(
+                "SELECT 1 FROM router_operations p JOIN router_bindings b ON b.id=p.session_id AND b.device_id=p.device_id"
+                " AND b.node_id=p.node_id AND b.boot_id=p.boot_id WHERE b.status='ready' AND b.id=? AND b.org=?"
+                " AND p.device_id=? AND p.node_id=? AND p.boot_id=? AND p.path=? AND p.turn_id=?"
+                " AND p.method='POST' AND p.state='complete' AND p.status BETWEEN 200 AND 299",
+                (sid, device.org, device.device_id, binding['node_id'], binding['boot_id'],
+                 _path(binding, '/prompt'), turn_id)).fetchone():
+            raise GateError(409, 'turn_stop_owner_unconfirmed', 'Не подтверждён исходный владелец хода')
+    op, fresh = state.operations.begin(device, binding, 'POST', _path(binding, f"/turns/{quote(turn_id, safe='')}/stop"),
+                                       {}, key, validate_new=validate_owner)
+    response = await _deliver_operation(state, binding, op, fresh, b'{}', None)
+    return await _public_operation(state, binding, op, response)
+
+
 @router.post("/harness/agent/sessions/{sid}/interrupt")
 async def agent_interrupt(sid: str, request: Request, device: Device = Depends(require_device)):
     return await _delegate(request, device, sid, "POST", "/interrupt")
@@ -1237,6 +1310,7 @@ async def agent_turn(sid: str, turn_id: str, request: Request, device: Device = 
     if response.status_code != 200:
         return _response(response)
     status = response.json()
+    status['turnScopedStop'] = {'version': 1, 'supported': turn_stop.supported(state.nodes, binding)}
     callbacks = status.pop("toolCallbacks", None)
     if isinstance(callbacks, dict) and all(callbacks.get(key) == value for key, value in {
         "version": 1, "sessionId": binding["local_id"], "nodeId": binding["node_id"],

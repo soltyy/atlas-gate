@@ -571,7 +571,8 @@ class Operations:
                 saved = response.json()
                 if row.get('steer') and isinstance(saved, dict) and saved.get('steer') is not None:
                     self.observe_steer(row['id'], saved['steer'])
-                confirmed = completed_response(saved, row['id'], require_id=file_upload_path(row['method'], row['path']))
+                confirmed = completed_response(saved, row['id'], require_id=file_upload_path(row['method'], row['path']),
+                                               operation=row)
                 if confirmed is not None:
                     self.complete(row['id'], confirmed, steer_receipt=saved.get('steer'))
             except (GateError, ValueError, KeyError, TypeError):

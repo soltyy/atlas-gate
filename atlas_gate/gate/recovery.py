@@ -21,6 +21,7 @@ from .api import gate, org_of, require_device
 from .errors import GateError, GateRoute
 from .operations import body_sha256, tool_result_not_sent
 from .receipts import completed_response
+from . import turn_stop
 from .history_identity import CAPABILITY as SOURCE_HISTORY_IDENTITY
 
 CAPABILITY = {
@@ -856,7 +857,7 @@ class Recovery:
             return None
         path = "/v1/sessions/" + quote(binding["local_id"], safe="")
         prompt = self.store._one(
-            "SELECT id FROM router_operations WHERE id=? AND device_id=? AND session_id=? AND node_id=?"
+            "SELECT id,boot_id FROM router_operations WHERE id=? AND device_id=? AND session_id=? AND node_id=?"
             " AND method='POST' AND path=? AND turn_id=? AND body_sha256=? AND state='complete' AND status BETWEEN 200 AND 299",
             (self.state.operations.key(device, prompts[0]["requestId"]), device.device_id, binding["id"], binding["node_id"],
              path + "/prompt", turn, prompts[0]["bodySha256"]))
@@ -864,9 +865,10 @@ class Recovery:
             return None
         stop_id = self.state.operations.key(device, stop_key)
         stop = self.store._one(
-            "SELECT response FROM router_operations WHERE id=? AND device_id=? AND session_id=? AND node_id=? AND boot_id=?"
-            " AND method='POST' AND path=? AND body_sha256=? AND state='complete' AND status=200",
-            (stop_id, device.device_id, binding["id"], binding["node_id"], binding["boot_id"], path + "/interrupt", body_sha256({})))
+            "SELECT * FROM router_operations WHERE id=? AND device_id=? AND session_id=? AND node_id=?"
+            " AND method='POST' AND path IN (?,?) AND body_sha256=? AND state='complete' AND status=200",
+            (stop_id, device.device_id, binding["id"], binding["node_id"], path + "/interrupt",
+             path + "/turns/" + quote(turn, safe="") + "/stop", body_sha256({})))
         if not stop:
             return None
         try:
@@ -875,12 +877,21 @@ class Recovery:
             return None
         if not isinstance(reply, dict) or reply.get("ok") is not True or reply.get("settled") is not True:
             return None
+        scoped = turn_stop.owner(stop)
+        # A scoped receipt names its original boot and turn even when the same
+        # durable journal is now served by a restarted, reconciled binding.
+        if scoped:
+            if (not turn_stop.settled(reply, scoped) or reply["terminalState"] != "interrupted"
+                    or not scoped['bootId'] or prompt['boot_id'] != scoped['bootId']):
+                return None
+        elif stop['boot_id'] != binding['boot_id']:
+            return None
         closed = reply.get("closedCalls")
         if (not isinstance(closed, list) or not all(isinstance(value, str) and value.strip() for value in closed)
                 or len(set(closed)) != len(closed) or call not in closed):
             return None
         journal = await self._interrupted_journal(binding, turn, journals)
-        if not journal:
+        if not journal or (scoped and reply["terminalSeq"] != journal["seq"]):
             return None
         last = journal["events"][-1]
         terminal = journal["terminal"]
@@ -891,13 +902,14 @@ class Recovery:
             return None
         event = self._callback_event(journal, operation)
         if (event is None
-                or not await self._unique_closed_callback(binding, device, path, turn, call, journals)
+                or (not scoped and not await self._unique_closed_callback(binding, device, path, turn, call, journals))
                 or not self._no_tool_delivery(device, binding, key, call, closed_callback=True)):
             return None
         return {"operation": operation, "sessionId": binding["id"], "turnId": turn, "callId": call,
                 "deliveryState": "closed", "stopCommandId": stop_id, "toolCallSeq": event["seq"], "terminalSeq": journal["seq"],
                 "terminal": {**terminal, "seq": last["seq"]},
-                "stopReceipt": {"state": "complete", "status": 200, "body": reply}}
+                "stopReceipt": {"state": "complete", "status": 200,
+                                "body": dict(reply, sessionId=binding["id"]) if scoped else reply}}
 
     @staticmethod
     def _callback_event(journal, operation):
