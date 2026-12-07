@@ -77,7 +77,7 @@ def _response(response):
                 code = "session_suspended"
             elif str(detail) == "router_identity_mismatch":
                 code = "router_identity_mismatch"
-            elif detail in ("turn_stop_not_current", "turn_stop_native_owner_unconfirmed"):
+            elif detail in turn_stop.REJECTIONS:
                 code = detail
             elif str(detail).startswith('resume_unavailable'):
                 code = 'sdk_session_recovery_unavailable'

@@ -2,6 +2,10 @@
 from urllib.parse import unquote
 
 
+REJECTIONS = ('turn_stop_not_current', 'turn_stop_in_progress', 'turn_stop_native_owner_unconfirmed',
+              'turn_stop_requires_reconciliation')
+
+
 def owner(op):
     parts = op['path'].split('/')
     if (op['method'] != 'POST' or len(parts) != 7 or parts[:3] != ['', 'v1', 'sessions']
@@ -29,8 +33,7 @@ def settled(value, expected):
 
 def definitive(status, value, expected):
     return (status == 200 and settled(value, expected)
-            or status == 409 and value in ({'detail': 'turn_stop_not_current'},
-                                           {'detail': 'turn_stop_native_owner_unconfirmed'}))
+            or status == 409 and isinstance(value, dict) and value.get('detail') in REJECTIONS)
 
 
 def supported(nodes, binding):

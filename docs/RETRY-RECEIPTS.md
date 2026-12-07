@@ -58,7 +58,10 @@ JSON-объектом. У зарегистрированного legacy `/interr
 `version`, `nodeId`, `bootId`, `sessionId` (публичный SID), `turnId`,
 `requestId` (значение `X-Atlas-Command-Id`), `ok`, `settled`, `closedCalls`,
 `terminalSeq` и `terminalState`. Итог хода читается из его собственного журнала.
-Возврат 409 `turn_stop_not_current` требует сверить исходный ход. При отсутствии
+При 409 `turn_stop_not_current`, `turn_stop_in_progress`,
+`turn_stop_native_owner_unconfirmed` или `turn_stop_requires_reconciliation`
+клиент сохраняет ответ команды и сверяет исходный ход. Последний код допускает
+частично выполненное прерывание. При отсутствии
 доказательства о закрытии конкретного callback клиент сохраняет прежний checkpoint.
 Возобновить доставку зарегистрированного адресного Stop после потери первого POST
 можно только по подтверждённому отсутствию команды на прежнем экземпляре Router.

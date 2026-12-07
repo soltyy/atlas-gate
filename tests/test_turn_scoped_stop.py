@@ -164,6 +164,26 @@ async def test_lookup_race_with_closed_binding_blocks_retry(scoped, monkeypatch)
     assert state.store._one('SELECT state FROM router_operations WHERE id=?', (op['id'],))['state'] == 'unknown'
 
 
+@pytest.mark.parametrize('code', turn_stop.REJECTIONS)
+async def test_exact_terminal_refusal_is_observable_without_callback_proof_or_redispatch(scoped, monkeypatch, code):
+    client, _, nodes, _, _, _ = scoped
+    dispatches = []
+
+    async def refused(node, method, path, **kwargs):
+        assert method == 'POST'
+        dispatches.append(path)
+        return httpx.Response(409, json={'detail': code})
+
+    monkeypatch.setattr(nodes, 'request', refused)
+    for result in [await client.post(STOP, headers=KEY, json={}),
+                   await client.get(PREFIX + '/commands', params={'requestId': 'original-stop'}),
+                   await client.post(STOP, headers=KEY, json={})]:
+        assert result.status_code == 409 and result.json()['error']['code'] == code
+        assert result.headers['X-Atlas-Command-State'] == 'complete'
+        assert 'closedCalls' not in result.json()
+    assert len(dispatches) == 1
+
+
 @pytest.mark.parametrize('fault', [None, 'seq', 'state', 'turnId', 'closedCalls'])
 async def test_scoped_stop_plan_checks_original_journal_and_returns_public_receipt(scoped, fault):
     _, state, nodes, recovery, ref, prompts = scoped
