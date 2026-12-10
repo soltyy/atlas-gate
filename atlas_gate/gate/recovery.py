@@ -649,6 +649,10 @@ class Recovery:
             result = record.get("result")
             if not isinstance(result, dict) or result.get("actionsReplayed") is not False:
                 return None
+            if (descriptor["kind"] == "resume_transport" and record.get("kind") == "resume_transport"
+                    and self._history_restore_rejected(result, binding["local_id"])):
+                return {"actionId": step["action_id"], "status": 409, "outcome": "rejected_not_sent",
+                        "scope": "transport_only", "code": "sdk_restore_history_unavailable", "retryable": False}
             if (result.get("outcome") == "rejected_not_sent" and result.get("scope") == "transport_only"
                     and result.get("code") in ("sdk_writer_busy", "capacity_exceeded") and result.get("retryable") is True):
                 return {"actionId": step["action_id"], "status": 429 if result["code"] == "capacity_exceeded" else 409, "outcome": "rejected_not_sent",
@@ -662,6 +666,48 @@ class Recovery:
             # Durable rejection plus the absence of a native step proves this
             # Router action stopped before native IO, not merely that HTTP ended.
             return {"actionId": step["action_id"], "status": confirmed.status_code, "outcome": "rejected"}
+        return None
+
+    @staticmethod
+    def _history_restore_rejected(result, session_id):
+        # A failed preconnect read is not proof that the history has been lost.
+        return (isinstance(result, dict) and result.get("sessionId") == session_id
+                and result.get("actionsReplayed") is False and result.get("outcome") == "rejected_not_sent"
+                and result.get("scope") == "transport_only" and result.get("code") == "sdk_restore_history_unavailable"
+                and result.get("retryable") is False)
+
+    def _current_restore_rejection(self, db, case, binding, native, branch):
+        """Match a current Router observation to our completed immutable native step."""
+        if not isinstance(native, dict) or native.get("bootId") != binding["boot_id"]:
+            return None
+        transport = native.get("transport")
+        marker = transport.get("restoreRejection") if isinstance(transport, dict) else None
+        if (not self._history_restore_rejected(marker, binding["local_id"])
+                or transport.get("ready") is not False or transport.get("replacementRequired") is not True):
+            return None
+        action_id, request = marker.get("actionId"), marker.get("request")
+        revision, steps = native.get("revision"), native.get("steps")
+        if (not isinstance(action_id, str) or not isinstance(request, dict)
+                or type(revision) is not int or revision < 2 or not isinstance(steps, dict)):
+            return None
+        if (any(type(request.get(field)) is not int for field in ("version", "expectedRevision", "generation", "controlEpoch"))
+                or request.get("version") != 1 or request.get("actionId") != action_id
+                or request.get("expectedRevision") != revision - 1
+                or request.get("generation") != branch["generation"]
+                or request.get("controlEpoch") != branch["control_epoch"]):
+            return None
+        record = steps.get(action_id)
+        if (not isinstance(record, dict) or record.get("state") != "complete"
+                or record.get("kind") != "resume_transport" or record.get("request") != request
+                or not self._history_restore_rejected(record.get("result"), binding["local_id"])):
+            return None
+        for saved in db.execute("SELECT * FROM recovery_steps WHERE case_id=? AND state='complete'", (case["id"],)):
+            descriptor, result = json.loads(saved["descriptor"]), json.loads(saved["result"])
+            if (descriptor.get("kind") == "resume_transport" and descriptor.get("routerCaseId") == native.get("id")
+                    and descriptor.get("routerActionId") == action_id and descriptor.get("nativeRequest") == request
+                    and result == {"actionId": saved["action_id"], "status": 409, "outcome": "rejected_not_sent",
+                                   "scope": "transport_only", "code": "sdk_restore_history_unavailable", "retryable": False}):
+                return result
         return None
 
     @staticmethod
@@ -1196,7 +1242,8 @@ class Recovery:
             source_ready, _ = self._ready(db, case["branch_id"], include_transport=False)
             current_inventory = branch["inventory_id"] == case["inventory_id"]
             goal = manifest.get("transportGoal", "ready")
-            if source_ready and current_inventory and native and not native_policy_error and binding["status"] != "closed" and not self.state.nodes.snapshots.get(binding.get("node_id"), {}).get("draining"):
+            restore_rejection = self._current_restore_rejection(db, current, binding, native, branch)
+            if source_ready and current_inventory and native and not restore_rejection and not native_policy_error and binding["status"] != "closed" and not self.state.nodes.snapshots.get(binding.get("node_id"), {}).get("draining"):
                 for action in native.get("actions", []):
                     if action.get("kind") not in ("resume_transport", "release_idle_transport") or not isinstance(action.get("id"), str):
                         continue
@@ -1234,8 +1281,13 @@ class Recovery:
                 transport_required = True
             if any(a["executor"] == "gate" and a["kind"] in ("resume_transport", "release_idle_transport") for a in actions):
                 transport_required = True
+            if restore_rejection and current_inventory and goal == "ready":
+                # Settle the attempt, not the transport goal or a new user's intent.
+                transport_required = True
             db.execute("UPDATE recovery_cases SET transport_required=? WHERE id=?", (int(transport_required), case_id))
             ready, reason = self._ready(db, case["branch_id"])
+            if restore_rejection and reason == "transport_recovery_required":
+                reason = "transport_restore_rejected"
             uncertain = any(o["outcome"] in ("outcome_unknown", "effect_unknown", "evidence_unavailable") for o in outcomes)
             own_pending = db.execute("SELECT 1 FROM recovery_steps WHERE case_id=? AND state IN ('prepared','started','unknown') LIMIT 1", (case_id,)).fetchone()
             state = "cancelled" if current["cancelled"] else "waiting" if own_pending else "plan_ready" if transport_required else "completed" if resolved else "plan_ready" if actions else "needs_input" if uncertain else "waiting"
