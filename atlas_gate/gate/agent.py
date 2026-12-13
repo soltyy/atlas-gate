@@ -148,7 +148,8 @@ async def _events(state, binding, turn, device, after=0, wait=0):
 
 async def _apply_event_page(state, binding, turn, device, doc, context_order):
     for event in doc.get('events', []):
-        state.operations.absorbed(binding, event)
+        if event.get('id') == turn:
+            state.operations.absorbed(binding, event)
     doc["events"] = [state.routing.translate(binding, ev) for ev in doc.get("events", [])]
     from .reasoning import confirm
     for event in doc['events']:
@@ -471,15 +472,10 @@ async def _control_receipt(state, op):
         try:
             response = await state.nodes.request(op["node_id"], "GET", "/v1/commands/" + op["id"])
             if response.status_code == 200:
-                from .receipts import completed_response
                 saved = response.json()
                 current['receiptState'] = saved.get('state', 'unknown') if isinstance(saved, dict) else 'malformed'
-                if current.get('steer') and isinstance(saved, dict) and saved.get('steer') is not None:
-                    state.operations.observe_steer(op['id'], saved['steer'])
-                confirmed = completed_response(saved, op['id'], require_id=file_upload_path(op['method'], op['path']),
-                                               operation=op)
+                confirmed = state.operations.consume_receipt(current, saved)
                 if confirmed is not None:
-                    state.operations.complete(op['id'], confirmed, steer_receipt=saved.get('steer'))
                     current = state.store._one('SELECT * FROM router_operations WHERE id=?', (op['id'],))
                 elif current['receiptState'] == 'complete':
                     current['receiptState'] = 'malformed'
@@ -705,15 +701,30 @@ async def reconcile_prompt_admission(sid: str, body: PromptAdmissionResolve, req
 def _operation_response(response, op):
     result = _response(response)
     if op.get('steer'):
-        try:
-            doc = json.loads(result.body)
-            if isinstance(doc, dict):
-                from .steering import public
-                doc['steer'] = public(json.loads(op['steer']), op['session_id'])
-                result = JSONResponse(doc, status_code=result.status_code,
-                                      headers={k: v for k, v in result.headers.items() if k != 'content-length'})
-        except (ValueError, TypeError):
-            pass
+        from .steering import public
+        steer = public(json.loads(op['steer']), op['session_id'])
+        # A later native observation can resolve a lost RPC reply. Keep the
+        # original 503 in the journal, but expose a single coherent outcome.
+        if 'target' in steer and steer['state'] == 'absorbed':
+            result = JSONResponse({'ok': True, 'uuid': steer['uuid'], 'turn': steer['turnId'],
+                                   'clientMessageId': steer['clientMessageId'], 'state': 'absorbed',
+                                   'steer': steer})
+        else:
+            try:
+                doc = json.loads(result.body)
+                if isinstance(doc, dict):
+                    doc['steer'] = steer
+                    if 'target' in steer and 'state' in doc:
+                        # The immutable ACK can still say accepted after a
+                        # reboot made the current delivery state unknown.
+                        doc.update(state=steer['state'], uuid=steer['uuid'], turn=steer['turnId'],
+                                   clientMessageId=steer['clientMessageId'])
+                        if steer['state'] != 'accepted':
+                            doc.pop('ok', None)
+                    result = JSONResponse(doc, status_code=result.status_code,
+                                          headers={k: v for k, v in result.headers.items() if k != 'content-length'})
+            except (ValueError, TypeError):
+                pass
     result.headers['X-Atlas-Command-State'] = 'complete'
     result.headers['X-Atlas-Command-Id'] = op['id']
     return result
@@ -771,13 +782,8 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
             if not fresh:
                 receipt = await state.nodes.request(binding["node_id"], "GET", "/v1/commands/" + op["id"])
                 if receipt.status_code == 200:
-                    from .receipts import completed_response
-                    saved = receipt.json()
-                    if op.get('steer') and isinstance(saved, dict) and saved.get('steer') is not None:
-                        state.operations.observe_steer(op['id'], saved['steer'])
-                    response = completed_response(saved, op['id'], require_id=file_upload, operation=op)
+                    response = state.operations.consume_receipt(op, receipt.json(), require_id=file_upload)
                     if response is not None:
-                        state.operations.complete(op["id"], response, steer_receipt=saved.get('steer'))
                         return response
                     raise _tool_result_pending(op)
                 if receipt.status_code != 404:
@@ -1207,6 +1213,8 @@ async def agent_steer(sid: str, body: SteerRequest, request: Request, device: De
     metadata = {'version': 1, 'sessionId': binding['local_id'], 'turnId': body.expectedTurnId,
                 'clientMessageId': body.clientMessageId, 'uuid': None, 'state': 'unknown',
                 'bodySha256': digest, '_targetBoot': target_boot, '_contract': 1, '_org': device.org}
+    if body.target is not None:
+        metadata['target'] = body.target.model_dump()
     op, fresh = state.operations.begin(device, binding, 'POST', _path(binding, '/steer'), original, key,
                                       body_digest=digest, steer=metadata)
     if not fresh and op['state'] == 'prepared':
@@ -1230,6 +1238,14 @@ async def agent_steer(sid: str, body: SteerRequest, request: Request, device: De
             validate(body, caps)
             if caps['targetBootId'] != target_boot or caps['targetNodeId'] != binding['node_id']:
                 raise GateError(409, 'steer_target_boot_mismatch', 'Сессия подтвердила другой runtime')
+            # Metadata reads can yield to revocation, session closure or a binding change.
+            if body.target is not None:
+                active = await require_device(request)
+                current = state.routing.get(sid, active)
+                if ((active.device_id, active.org, active.user_id) != (device.device_id, device.org, device.user_id)
+                        or any(current[k] != binding[k] for k in ('node_id', 'local_id', 'boot_id', 'route'))):
+                    raise GateError(409, 'router_identity_mismatch', 'Владелец адресного steer изменился')
+                _policy(state, active, current, request)
             validate_prompt(PromptRequest(id=body.clientMessageId, text=body.text, attachments=body.attachments),
                             None)  # Legacy prompt/upload ceilings are not strong SDK input limits.
         except GateError as failed:

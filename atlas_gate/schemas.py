@@ -220,6 +220,20 @@ class ToolResultRequest(BaseModel):
     attachments: list[Attachment] = Field(default_factory=list)
 
 
+class SteerTarget(BaseModel):
+    """Адрес конкретного живого исполнения, полученный в subagent_steer_ready."""
+
+    model_config = ConfigDict(extra='forbid')
+    taskId: StrictStr = Field(min_length=1, max_length=200)
+    executionId: StrictStr = Field(min_length=1, max_length=200)
+
+    @model_validator(mode='after')
+    def exact_address(self):
+        if self.taskId != self.taskId.strip() or self.executionId != self.executionId.strip():
+            raise ValueError('Адрес дочернего исполнения должен быть передан без изменений')
+        return self
+
+
 class SteerRequest(BaseModel):
     """Реплика человека в идущий ход (issue #145 харнеса)."""
 
@@ -228,6 +242,7 @@ class SteerRequest(BaseModel):
     text: StrictStr
     expectedTurnId: StrictStr | None = None
     clientMessageId: StrictStr | None = None
+    target: SteerTarget | None = None
     attachments: list[Attachment] = Field(default_factory=list)
 
     @model_validator(mode='after')
@@ -235,6 +250,8 @@ class SteerRequest(BaseModel):
         import uuid
         if (self.expectedTurnId is None) != (self.clientMessageId is None):
             raise ValueError('expectedTurnId и clientMessageId обязательны вместе')
+        if 'target' in self.model_fields_set and (self.target is None or self.clientMessageId is None):
+            raise ValueError('Адресный steer требует точные taskId, executionId и идентичность steer v1')
         if self.clientMessageId is not None:
             if not self.expectedTurnId or len(self.expectedTurnId) > 200:
                 raise ValueError('expectedTurnId должен содержать 1..200 знаков')

@@ -35,7 +35,7 @@ wheels = [
 
 [[package]]
 name = "atlas-gate"
-version = "0.4.61"
+version = "0.4.62"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },

@@ -98,6 +98,7 @@ def capability(value):
             'requiredHeader': CONTRACT_HEADER,
             'requiredHeaders': {CONTRACT_HEADER: '1', TARGET_HEADER: value['targetBootId']},
             'targetNodeId': value['targetNodeId'], 'targetBootId': value['targetBootId'],
+            **({'childSteerV1': True} if value.get('childSteerV1') is True else {}),
             'attachments': {k: attachments[k] for k in ('images', 'documents')}}
 
 
@@ -105,6 +106,13 @@ def validate(body, caps):
     if caps.get('supported') is False:
         raise GateError(422, 'steering_unsupported', 'Router не подтвердил точный durable steer',
                         state='not_applied', deliveryState='not_sent')
+    if getattr(body, 'target', None) is not None:
+        if caps.get('childSteerV1') is not True:
+            raise GateError(422, 'child_steering_unsupported', 'Router не подтвердил адресный steer',
+                            state='not_applied', deliveryState='not_sent')
+        if body.attachments:
+            raise GateError(422, 'steer_attachments_unsupported', 'Адресный steer не принимает вложения',
+                            state='not_applied', deliveryState='not_sent')
     for item in body.attachments:
         flag = 'images' if item.kind == 'image' else 'documents'
         if not caps['attachments'][flag]:
@@ -135,9 +143,17 @@ async def negotiate(nodes, binding):
     return {'version': 1, 'supported': False}
 
 
+def same_target(old, new):
+    # Omitted means root. Null, a partial address, or another execution must never match.
+    if 'target' not in old:
+        return 'target' not in new
+    return isinstance(old['target'], dict) and old['target'] == new.get('target')
+
+
 def merge(old, new):
     """Validate receipt identity; an ACK must never overwrite prior absorption."""
-    if (not isinstance(new, dict) or new.get('version') != 1
+    if (not isinstance(new, dict) or type(new.get('version')) is not int or new.get('version') != 1
+            or not same_target(old, new)
             or any(new.get(k) != old.get(k) for k in
                    ('sessionId', 'turnId', 'clientMessageId', 'bodySha256'))
             or new.get('state') not in ('accepted', 'absorbed', 'not_applied', 'unknown')
