@@ -393,6 +393,22 @@ class Operations:
                 raise
         return self.store._one("SELECT * FROM router_operations WHERE id=?", (rid,)), True
 
+    def consume_receipt(self, op, envelope, *, require_id=False):
+        """Validate one journal lookup before applying its steer projection or cached HTTP result."""
+        from .receipts import completed_response, file_upload_path
+        addressed = op.get('steer') and 'target' in json.loads(op['steer'])
+        if addressed and (not isinstance(envelope, dict) or envelope.get('requestId') != op['id']):
+            raise ValueError('child steer journal identity mismatch')
+        confirmed = completed_response(envelope, op['id'], operation=op,
+                                       require_id=require_id or file_upload_path(op['method'], op['path']))
+        if confirmed is not None:
+            self.complete(op['id'], confirmed, steer_receipt=envelope.get('steer'))
+        elif op.get('steer') and isinstance(envelope, dict) and envelope.get('steer') is not None:
+            if envelope.get('state') == 'complete':
+                raise ValueError('malformed steer completion')
+            self.observe_steer(op['id'], envelope['steer'])
+        return confirmed
+
     def complete(self, rid, response, *, steer_receipt=None, pre_dispatch=None):
         with self.store._lock:
             db = self.store._db
@@ -435,6 +451,14 @@ class Operations:
                         reported = response.json().get('steer')
                     except (ValueError, AttributeError):
                         reported = None
+                    if 'target' in saved:
+                        if response.is_success and reported is None:
+                            raise ValueError('missing child steer ACK')
+                        if reported is not None and steer_receipt is not None:
+                            # The current projection and immutable HTTP body
+                            # must belong to the same execution and native UUID.
+                            from .steering import merge
+                            merge(merge(saved, reported), steer_receipt)
                     if steer_receipt is not None:
                         # GET's current projection outranks the immutable old
                         # HTTP ACK body, especially accepted -> unknown on reboot.
@@ -444,7 +468,22 @@ class Operations:
                         saved = merge(saved, reported)
                         if steer_receipt is not None and reported.get('state') == 'unknown' and saved['state'] == 'unknown':
                             saved['_lookupUnknown'] = True
+                            if 'target' in saved:
+                                # Keep observing while the child can still run. Require a journal
+                                # read *after* the exact parent's terminal before quieting it.
+                                parent = db.execute("""SELECT id FROM router_operations
+                                    WHERE session_id=? AND device_id=? AND node_id=? AND boot_id=?
+                                      AND turn_id=? AND path=? AND method='POST' AND state='complete'
+                                      AND status=202 AND finished=1 AND accounted=1""",
+                                    (old['session_id'], old['device_id'], old['node_id'], old['boot_id'],
+                                     saved['turnId'], '/v1/sessions/' + quote(saved['sessionId'], safe='') + '/prompt')
+                                ).fetchone()
+                                if parent:
+                                    saved['_terminalParentCommand'] = parent['id']
                     db.execute('UPDATE router_operations SET steer=? WHERE id=?', (json.dumps(saved), rid))
+                    if 'target' in saved and old['state'] == 'complete':
+                        db.execute('COMMIT')
+                        return  # Only the projection can advance. The original ACK bytes stay immutable.
                 db.execute("UPDATE router_operations SET state='complete',status=?,response=?,file_preflight=NULL,finished=CASE WHEN path LIKE '%/compact' THEN 1 ELSE finished END WHERE id=?", (response.status_code, response.text, rid))
                 if old and old["state"] != "complete" and old["quota_day"] and response.status_code >= 400:
                     user = db.execute("SELECT user_id FROM devices WHERE device_id=?", (old["device_id"],)).fetchone()
@@ -506,18 +545,31 @@ class Operations:
         """Persist before delivering the event/cursor, including ACK/event reordering."""
         if event.get('type') != 'steer_absorbed' or not event.get('uuid'):
             return
-        for row in self.store._all('SELECT id,steer FROM router_operations WHERE session_id=? AND steer IS NOT NULL', (binding['id'],)):
+        from .steering import same_target
+        message = event.get('clientMessageId')
+        if not isinstance(message, str) or not message:
+            return
+        for row in self.store._all("""SELECT id,device_id,node_id,boot_id,steer FROM router_operations
+                WHERE session_id=? AND steer IS NOT NULL AND json_extract(steer,'$.clientMessageId')=?""",
+                (binding['id'], message)):
             saved = json.loads(row['steer'])
-            if saved['turnId'] == event.get('id') and saved['clientMessageId'] == event.get('clientMessageId'):
-                try:
-                    self.observe_steer(row['id'], {**saved, 'uuid': event['uuid'], 'state': 'absorbed'})
-                except ValueError:
-                    continue
+            if saved['turnId'] != event.get('id') or not same_target(saved, event):
+                continue
+            if 'target' in saved and (
+                    (row['device_id'], row['node_id'], row['boot_id'], saved['_org'], saved['sessionId'],
+                     saved['_targetBoot']) !=
+                    (binding['device_id'], binding['node_id'], binding['boot_id'], binding['org'],
+                     binding['local_id'], binding['boot_id'])):
+                continue
+            try:
+                self.observe_steer(row['id'], {**saved, 'uuid': event['uuid'], 'state': 'absorbed'})
+            except ValueError:
+                continue
 
     async def reconcile(self, nodes):
-        # A closed session and an accounted terminal on the exact source turn
-        # stop background polling of a confirmed unknown projection. The original
-        # receipt, explicit GET and later steer_absorbed evidence remain usable.
+        # A child execution ends with its parent. A root steer additionally needs
+        # session closure. Quieting an unknown never precludes explicit lookup
+        # or a later steer_absorbed observation.
         # Defer pinned session closes until discovery confirms their original
         # Router process. Filter in SQLite before loading large legacy queues.
         # File DELETEs, other commands and explicit receipt reads are unaffected.
@@ -534,13 +586,16 @@ class Operations:
                 AND o.steer IS NOT NULL AND json_extract(o.steer,'$.state') IN ('accepted','unknown')
                 AND NOT EXISTS (
                     SELECT 1 FROM router_bindings b JOIN router_operations prompt ON prompt.session_id=b.id
-                    WHERE b.id=o.session_id AND b.status='closed' AND b.device_id=o.device_id
+                    WHERE b.id=o.session_id AND b.device_id=o.device_id
                       AND b.node_id=o.node_id AND b.local_id=json_extract(o.steer,'$.sessionId')
                       AND b.org=json_extract(o.steer,'$._org') AND o.boot_id=json_extract(o.steer,'$._targetBoot')
                       AND prompt.device_id=o.device_id AND prompt.node_id=o.node_id AND prompt.boot_id=o.boot_id
                       AND prompt.turn_id=json_extract(o.steer,'$.turnId') AND prompt.path='/v1/sessions/'||b.local_id||'/prompt'
-                      AND prompt.finished=1 AND prompt.accounted=1 AND o.state='complete' AND o.status=200
+                      AND prompt.finished=1 AND prompt.accounted=1 AND o.state='complete'
                       AND json_extract(o.steer,'$.state')='unknown' AND json_extract(o.steer,'$._lookupUnknown')=1
+                      AND ((json_type(o.steer,'$.target') IS NULL AND b.status='closed' AND o.status=200)
+                        OR (json_type(o.steer,'$.target')='object' AND o.status IN (200,503)
+                            AND prompt.id=json_extract(o.steer,'$._terminalParentCommand')))
                 )""", (json.dumps(boots),))
         misses = getattr(nodes, 'historical_misses', {})
         for rid in misses.keys() - {r['id'] for r in rows if r['state'] == 'unknown'}:
@@ -567,14 +622,7 @@ class Operations:
                     misses[rid] = scope
                 if response.status_code != 200:
                     continue
-                from .receipts import completed_response, file_upload_path
-                saved = response.json()
-                if row.get('steer') and isinstance(saved, dict) and saved.get('steer') is not None:
-                    self.observe_steer(row['id'], saved['steer'])
-                confirmed = completed_response(saved, row['id'], require_id=file_upload_path(row['method'], row['path']),
-                                               operation=row)
-                if confirmed is not None:
-                    self.complete(row['id'], confirmed, steer_receipt=saved.get('steer'))
+                self.consume_receipt(row, response.json())
             except (GateError, ValueError, KeyError, TypeError):
                 continue
             finally:
