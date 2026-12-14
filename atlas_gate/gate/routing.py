@@ -10,6 +10,7 @@ from .errors import GateError
 from ..sdk_tools import SdkTools, supports, enabled, defaults, permitted
 from .reasoning import select_request, validate_node, confirm
 from .node_channel import ChannelClient
+from .steering import confirm_creation, interactive_node
 from ..reasoning import ReasoningError, concrete
 
 DDL = """
@@ -38,7 +39,8 @@ class Routing:
                          "recovery_source", "creation_scope", "resume_sdk_id", "create_body_sha256", "idle_file_revoke"):
                 if name not in columns:
                     store._db.execute(f"ALTER TABLE router_bindings ADD COLUMN {name} TEXT")
-            for name, kind in (("rejection_status", "INTEGER"), ("rejection_body", "BLOB")):
+            for name, kind in (("rejection_status", "INTEGER"), ("rejection_body", "BLOB"),
+                               ("interactive_delegation", "INTEGER")):
                 if name not in columns:
                     store._db.execute(f"ALTER TABLE router_bindings ADD COLUMN {name} {kind}")
             store._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS router_binding_request ON router_bindings(request_key)")
@@ -185,6 +187,8 @@ class Routing:
                     or not info or info.get('bootId') != boot_id or not info.get('ready') or info.get('draining')
                     or 'durable_commands' not in info.get('capabilities', ())):
                 raise self.creation_pending()
+            if old['interactive_delegation'] == 1 and not interactive_node(node_id, info):
+                raise self.creation_pending()
             reasoning = json.loads(old['reasoning_snapshot'] or 'null')
             tools = json.loads(old['sdk_tools'] or 'null')
             if not isinstance(reasoning, dict) or not isinstance(tools, dict):
@@ -307,6 +311,7 @@ class Routing:
             candidates = []
             excluded = []
             model_compatible = False
+            interactive_missing = False
             reasoning_failure, reasoning_compatible = None, False
             loads = self.nodes.reserved() if hasattr(self.nodes, "reserved") else {n: i.get("activeTurns", 0) for n, i in self.nodes.snapshots.items()}
             for node_id, info in self.nodes.snapshots.items():
@@ -325,6 +330,9 @@ class Routing:
                     continue
                 if model not in {m.get("value") for m in info["models"]}:
                     excluded.append('model_unavailable')
+                    continue
+                if payload.get('interactiveDelegation') is True and not interactive_node(node_id, info):
+                    interactive_missing = True
                     continue
                 model_compatible = True
                 try:
@@ -361,6 +369,10 @@ class Routing:
             if not candidates:
                 if reasoning_failure is not None and not reasoning_compatible:
                     raise GateError(422, reasoning_failure.code, str(reasoning_failure))
+                if interactive_missing and not model_compatible:
+                    raise GateError(422, 'interactive_delegation_unsupported',
+                                    'Router не подтвердил интерактивное делегирование',
+                                    outcome='not_sent', phase='session_create')
                 if excluded and not model_compatible:
                     # A pre-admission refusal does not replace a previous unknown
                     # create receipt. Reprobe on the next existing create attempt.
@@ -386,8 +398,9 @@ class Routing:
             boot_id = self.nodes.snapshots[node_id]["bootId"]
             recovery_source = json.dumps({'previousSessionId': resume.get('id'),
                 'allowHistoryFallback': bool(payload.get('allowHistoryFallback'))}) if resume else None
-            self.store._exec("INSERT INTO router_bindings(id,device_id,org,route,node_id,boot_id,model,roles,status,created,sdk_alias,request_key,fingerprint,sdk_tools,reasoning_snapshot,recovery_source,creation_scope,resume_sdk_id,create_body_sha256) VALUES (?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?,?,?,?,?)",
-                (sid, device.device_id, device.org, route, node_id, boot_id, model, json.dumps(payload.get("agents", [])), time.time(), alias, key, fingerprint, json.dumps(tools), json.dumps(reasoning_snapshot), recovery_source, scope, resume_sdk_id, hashlib.sha256(body).hexdigest()))
+            self.store._exec("INSERT INTO router_bindings(id,device_id,org,route,node_id,boot_id,model,roles,status,created,sdk_alias,request_key,fingerprint,sdk_tools,reasoning_snapshot,recovery_source,creation_scope,resume_sdk_id,create_body_sha256,interactive_delegation) VALUES (?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?,?,?,?,?,?)",
+                (sid, device.device_id, device.org, route, node_id, boot_id, model, json.dumps(payload.get("agents", [])), time.time(), alias, key, fingerprint, json.dumps(tools), json.dumps(reasoning_snapshot), recovery_source, scope, resume_sdk_id, hashlib.sha256(body).hexdigest(),
+                 1 if payload.get('interactiveDelegation') is True else None))
             self.active_creations.add(sid)
         try:
             return await self.dispatch_creation(sid, node_id, boot_id, key, body, reasoning_snapshot, recovery_source)
@@ -415,22 +428,20 @@ class Routing:
         try:
             created = response.json()
             confirm(reasoning_snapshot, created)
-            requested = SdkTools.model_validate(json.loads(body).get('sdkTools') or {})
+            sent = json.loads(body)
+            requested = SdkTools.model_validate(sent.get('sdkTools') or {})
             if enabled(requested) and created.get('sdkTools') != requested.model_dump():
                 raise ValueError('SDK tools acknowledgement missing')
             local_id = created["id"]
             if not isinstance(local_id, str) or not local_id:
                 raise ValueError("invalid session id")
             self.recovery_ack({'recovery_source': recovery_source}, created)
+            await confirm_creation(self.nodes, created, {'node_id': node_id, 'boot_id': boot_id,
+                'local_id': local_id, 'interactive_delegation': sent.get('interactiveDelegation') is True})
         except (ValueError, KeyError, TypeError):
             self.store._exec("UPDATE router_bindings SET status='unknown' WHERE id=? AND status IN ('creating','unknown')", (sid,))
             raise GateError(502, "command_outcome_unknown", "Router вернул неверный ответ создания")
         created["id"] = sid
-        if 'steering' in created:
-            from .steering import capability, negotiate
-            if capability(created['steering']).get('supported') is not False:
-                created['steering'] = await negotiate(self.nodes,
-                    {'node_id': node_id, 'boot_id': boot_id, 'local_id': local_id})
         if isinstance(created.get('questionAnswers'), dict) and created['questionAnswers'].get('supported') is True:
             from .question_answers import negotiate as negotiate_questions
             created['questionAnswers'] = await negotiate_questions(self.nodes,
@@ -472,10 +483,7 @@ class Routing:
                 if not isinstance(local, str) or not local:
                     continue
                 created = dict(created, id=binding["id"])
-                if 'steering' in created:
-                    from .steering import capability, negotiate
-                    if capability(created['steering']).get('supported') is not False:
-                        created['steering'] = await negotiate(self.nodes, dict(binding, local_id=local))
+                await confirm_creation(self.nodes, created, dict(binding, local_id=local))
                 if isinstance(created.get('questionAnswers'), dict) and created['questionAnswers'].get('supported') is True:
                     from .question_answers import negotiate as negotiate_questions
                     created['questionAnswers'] = await negotiate_questions(self.nodes, dict(binding, local_id=local))
