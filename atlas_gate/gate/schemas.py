@@ -189,6 +189,8 @@ class SessionScope(BaseModel):
 
 
 class GateAgentSessionCreate(BaseModel):
+    # Omitted/false must preserve the exact pre-#164 fingerprint and Router wire.
+    interactiveDelegation: StrictBool = Field(default=False, exclude_if=lambda value: value is False)
     sessionScope: SessionScope | None = None
     adaptiveFiles: AdaptiveFilesOffer | None = None
     reasoning: ReasoningSettings | None = None
