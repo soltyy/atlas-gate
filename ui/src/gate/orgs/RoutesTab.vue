@@ -12,7 +12,10 @@ function setKind(r: Route, kind: Route['kind']) {
     r.protocol = 'atlas-agent'
     r.upstream_url = ''
     r.key_env = ''
-  } else if (r.protocol === 'atlas-agent') r.protocol = 'openai'
+  } else {
+    delete r.modelFallback
+    if (r.protocol === 'atlas-agent') r.protocol = 'openai'
+  }
 }
 
 function add() {

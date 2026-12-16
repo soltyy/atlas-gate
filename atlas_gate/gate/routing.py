@@ -36,7 +36,8 @@ class Routing:
             store._db.executescript(DDL)
             columns = {r[1] for r in store._db.execute("PRAGMA table_info(router_bindings)")}
             for name in ("request_key", "fingerprint", "response", "sdk_tools", "reasoning_snapshot",
-                         "recovery_source", "creation_scope", "resume_sdk_id", "create_body_sha256", "idle_file_revoke"):
+                         "recovery_source", "creation_scope", "resume_sdk_id", "create_body_sha256", "idle_file_revoke",
+                         "model_replacement"):
                 if name not in columns:
                     store._db.execute(f"ALTER TABLE router_bindings ADD COLUMN {name} TEXT")
             for name, kind in (("rejection_status", "INTEGER"), ("rejection_body", "BLOB"),
@@ -95,6 +96,12 @@ class Routing:
             cached = self.creation_response(saved)
             if cached is not None:
                 return cached
+            created = dict(created)
+            created.pop('modelReplacement', None)
+            if saved['model_replacement']:
+                if created.get('model', saved['model']) != saved['model']:
+                    raise self.creation_pending()
+                created['modelReplacement'] = json.loads(saved['model_replacement'])
             if 'steering' in created:
                 from .steering import bound_capability
                 created = dict(created, steering=bound_capability(created['steering'], saved))
@@ -148,7 +155,7 @@ class Routing:
         return resume
 
     def creation_body(self, payload, model, reasoning, sdk_tools, node_id, resume):
-        body = {k: v for k, v in payload.items() if k != 'sessionScope'}
+        body = {k: v for k, v in payload.items() if k not in ('sessionScope', 'routeId', 'modelReplacementRevision')}
         body.update(model=model, sdkTools=sdk_tools)
         if reasoning['selected'] is not None:
             body['reasoning'] = reasoning['selected']
@@ -162,7 +169,7 @@ class Routing:
     def creation_pending():
         return GateError(409, "command_outcome_unknown", "создание требует сверки")
 
-    async def retry_creation(self, old, device, route, model, payload, fingerprint, sdk_policy):
+    async def retry_creation(self, old, device, route, model, payload, fingerprint, sdk_policy, selection=None):
         if old["org"] != device.org or old["device_id"] != device.device_id:
             raise GateError(404, "not_found", "сессия не найдена")
         if old["fingerprint"] != fingerprint:
@@ -182,6 +189,19 @@ class Routing:
                 return cached
             if not missing or old['status'] not in ('creating', 'unknown') or old['local_id']:
                 raise self.creation_pending()
+            # A missing receipt is never an invitation to select a different
+            # target. Rebuild only the exact old request under current rights.
+            if selection:
+                await self.nodes.refresh_for(device.org, route)
+                try:
+                    effective, plan, sdk_policy, _ = selection.resolve(route, model, None)
+                except GateError as failed:
+                    raise self.creation_pending() from failed
+                if (effective != old['model'] or (plan.public if plan else None)
+                        != json.loads(old['model_replacement'] or 'null')
+                        or plan and node_id not in plan.nodes):
+                    raise self.creation_pending()
+                model = effective
             node, info = self.nodes.config.get(node_id), self.nodes.snapshots.get(node_id)
             if (not node or not node.enabled or device.org not in node.orgs or route not in node.routes
                     or not info or info.get('bootId') != boot_id or not info.get('ready') or info.get('draining')
@@ -251,15 +271,17 @@ class Routing:
                     (resume['id'],))):
                 raise GateError(409, 'session_recovery_pending', 'Прежний Router не подтвердил завершение хода')
 
-    async def create(self, device, route, model, payload, limit, request_id=None, sdk_policy=None, reasoning_policy=None):
+    async def create(self, device, route, model, payload, limit, request_id=None, sdk_policy=None, reasoning_policy=None, *, selection=None):
         if request_id is not None and (not request_id or len(request_id) > 200):
             raise GateError(422, "invalid_request", "request_id должен содержать 1..200 знаков")
         key = hashlib.sha256((device.device_id + ":" + (request_id or str(uuid.uuid4()))).encode()).hexdigest()
-        fingerprint = hashlib.sha256(json.dumps({"route": route, "model": model, "payload": payload}, sort_keys=True).encode()).hexdigest()
         old = self.store._one("SELECT * FROM router_bindings WHERE request_key=?", (key,))
         trace_binding(key, old)
+        if selection:
+            route, model = selection.requested(old)
+        fingerprint = hashlib.sha256(json.dumps({"route": route, "model": model, "payload": payload}, sort_keys=True).encode()).hexdigest()
         if old:
-            return await self.retry_creation(old, device, route, model, payload, fingerprint, sdk_policy)
+            return await self.retry_creation(old, device, route, model, payload, fingerprint, sdk_policy, selection)
         scope = json.dumps(payload['sessionScope'], sort_keys=True) if payload.get('sessionScope') else None
         # Network preflight is outside the atomic reservation. Ordinary CREATE
         # must not scan every old chat on this device: the background reconciler
@@ -299,6 +321,9 @@ class Routing:
             if unresolved:
                 raise self.creation_pending()
             # Resolve AFTER the immutable receipt lookup. Reload cannot rewrite an old create.
+            plan = None
+            if selection:
+                model, plan, sdk_policy, reasoning_policy = selection.resolve(route, model, resume)
             reasoning_snapshot = select_request(payload.get('reasoning'), reasoning_policy)
             if any(concrete(a.get('reasoning')) for a in payload.get('agents', [])):
                 raise GateError(422, 'reasoning_subagent_unsupported',
@@ -317,6 +342,8 @@ class Routing:
             for node_id, info in self.nodes.snapshots.items():
                 n = self.nodes.config[node_id]
                 if not n.enabled or device.org not in n.orgs or route not in n.routes:
+                    continue
+                if plan and node_id not in plan.nodes:
                     continue
                 if resume and node_id != resume["node_id"]:
                     continue
@@ -398,9 +425,10 @@ class Routing:
             boot_id = self.nodes.snapshots[node_id]["bootId"]
             recovery_source = json.dumps({'previousSessionId': resume.get('id'),
                 'allowHistoryFallback': bool(payload.get('allowHistoryFallback'))}) if resume else None
-            self.store._exec("INSERT INTO router_bindings(id,device_id,org,route,node_id,boot_id,model,roles,status,created,sdk_alias,request_key,fingerprint,sdk_tools,reasoning_snapshot,recovery_source,creation_scope,resume_sdk_id,create_body_sha256,interactive_delegation) VALUES (?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?,?,?,?,?,?)",
+            self.store._exec("INSERT INTO router_bindings(id,device_id,org,route,node_id,boot_id,model,roles,status,created,sdk_alias,request_key,fingerprint,sdk_tools,reasoning_snapshot,recovery_source,creation_scope,resume_sdk_id,create_body_sha256,interactive_delegation,model_replacement) VALUES (?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sid, device.device_id, device.org, route, node_id, boot_id, model, json.dumps(payload.get("agents", [])), time.time(), alias, key, fingerprint, json.dumps(tools), json.dumps(reasoning_snapshot), recovery_source, scope, resume_sdk_id, hashlib.sha256(body).hexdigest(),
-                 1 if payload.get('interactiveDelegation') is True else None))
+                 1 if payload.get('interactiveDelegation') is True else None,
+                 json.dumps(plan.public, sort_keys=True) if plan else None))
             self.active_creations.add(sid)
         try:
             return await self.dispatch_creation(sid, node_id, boot_id, key, body, reasoning_snapshot, recovery_source)

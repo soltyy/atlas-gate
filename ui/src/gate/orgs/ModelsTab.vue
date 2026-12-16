@@ -4,6 +4,7 @@
 import { computed } from 'vue'
 import FieldErr from './FieldErr.vue'
 import ModelMetrics from './ModelMetrics.vue'
+import ModelReplacement from './ModelReplacement.vue'
 import type { EditorContext, ModelEntry, OrgConfig, Route } from './types'
 import { fmtNum } from './util'
 
@@ -73,7 +74,7 @@ function idxOf(r: Route, model: string): number {
 
 <template>
   <FieldErr :errors="errors" loc="models" />
-  <section v-for="r in org.routes" :key="r.id" class="sub" :data-route="r.id">
+  <section v-for="(r, routeIndex) in org.routes" :key="r.id" class="sub" :data-route="r.id">
     <h4>{{ r.id || '(без id)' }} <span class="muted">{{ r.kind === 'router-agent' ? 'подписка роутера' : 'провайдер' }}</span>
       <span v-if="!r.enabled" class="badge neutral">маршрут выключен</span>
       <template v-if="r.kind === 'router-agent'">
@@ -108,6 +109,9 @@ function idxOf(r: Route, model: string): number {
           </tr>
         </tbody>
       </table>
+      <ModelReplacement :route="r" :selected="modelsOf(r).filter(({ m }) => m.enabled).map(({ m }) => m.model)"
+        :available="catalog(r).map(m => m.value)" />
+      <FieldErr :errors="errors" :loc="'routes.' + routeIndex + '.modelFallback'" deep />
       <details><summary>Все показатели моделей маршрута</summary>
         <ModelMetrics v-for="{ m, i } in modelsOf(r)" :key="i" :model="m"
           :contract="ctx.model_contracts?.[r.id]?.[m.model]" />

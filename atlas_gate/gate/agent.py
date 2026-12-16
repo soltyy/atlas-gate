@@ -106,6 +106,118 @@ def _selection(state, device, model=None, route_id=None):
     return str(selected["route_id"]), str(selected["model"])
 
 
+def _configured(state, device, route, model):
+    org = org_of(state, device)
+    if not any(m.route_id == route and m.model == model and org.route(route).enabled
+               for m in org.models_of('router-agent')):
+        raise GateError(403, 'policy_denied', 'маршрут/модель не разрешены организацией')
+
+
+def _transition(change, phase):
+    # This is not a receipt for any earlier command and never authorizes
+    # repeating one. A new transport needs its own context & attachment proof.
+    raise GateError(422, 'model_transition_required',
+                    'Нужна новая сессия модели с сохранением контекста беседы',
+                    phase=phase, outcome='not_sent', retryable=False, modelReplacement=change.public)
+
+
+def _published_plan(state, device, route, model):
+    if not any(item['routeId'] == route and item['requestedModel'] == model
+               for item in state.bodies[device.org].get('modelReplacements', [])):
+        return None
+    org = org_of(state, device)
+    change = state.model_catalog.plan(state.nodes, org, org.route(route), model)
+    if change and change.public in state.bodies[device.org].get('modelReplacements', []):
+        return change
+    return None
+
+
+class _CreateSelection:
+    """Keep immutable request identity separate from selection at reservation."""
+    def __init__(self, state, device, request, body):
+        self.state, self.device, self.request, self.body = state, device, request, body
+
+    def _authorize(self, route, model):
+        state, device, body = self.state, self.device, self.body
+        org = org_of(state, device)
+        _configured(state, device, route, model)
+        check_data_class(state, device, self.request, route)
+        if body.sdkTools is not None and not permitted(body.sdkTools, org.sdk_tools):
+            raise GateError(403, 'policy_denied', 'SDK tools не разрешены организацией')
+        if body.sessionScope:
+            agent = next((a for a in org.agents if a.id == body.sessionScope.agentId), None)
+            if agent and agent.allowed_routes and route not in agent.allowed_routes:
+                raise GateError(403, 'policy_denied', 'маршрут не разрешён агенту')
+        for role in body.agents:
+            if role.model and role.model != 'inherit':
+                _configured(state, device, route, role.model)
+        return org
+
+    def requested(self, old):
+        state, device, body = self.state, self.device, self.body
+        if old:
+            if old['org'] != device.org or old['device_id'] != device.device_id:
+                raise GateError(404, 'not_found', 'сессия не найдена')
+            route = old['route']
+            model = json.loads(old['model_replacement'] or '{}').get('requestedModel', old['model'])
+            self._authorize(route, old['model'])
+        elif body.model:
+            routes = {m.route_id for m in org_of(state, device).models_of('router-agent')
+                      if m.model == body.model and (not body.routeId or body.routeId == m.route_id)
+                      and org_of(state, device).route(m.route_id).enabled}
+            if not routes:
+                raise GateError(403, 'policy_denied', 'маршрут/модель не разрешены профилем')
+            if len(routes) > 1:
+                if body.resumeSessionId:
+                    resume = state.routing.resolve_resume(device, None, body.model, body.resumeSessionId)
+                    routes &= {resume.get('route')}
+                if len(routes) != 1:
+                    raise GateError(422, 'model_route_required', 'Уточните маршрут модели',
+                                    outcome='not_sent', phase='session_create')
+            route, model = next(iter(routes)), body.model
+        else:
+            if body.modelReplacementRevision:
+                raise GateError(422, 'invalid_request', 'Для подтверждения замены необходима исходная модель')
+            route, model = _selection(state, device, route_id=body.routeId)
+        self._authorize(route, model)
+        return route, model
+
+    def resolve(self, route, model, resume):
+        state, device, body = self.state, self.device, self.body
+        org = self._authorize(route, model)
+        state.publish_models_if_changed()
+        plan = _published_plan(state, device, route, model)
+        if body.modelReplacementRevision and (not plan or plan.public['revision'] != body.modelReplacementRevision):
+            raise GateError(409, 'model_replacement_changed', 'Выбор модели изменился, обновите профиль',
+                            outcome='not_sent', phase='session_create')
+        target = plan.public['effectiveModel'] if plan else model
+        if plan and body.sessionScope:
+            scope = json.dumps(body.sessionScope.model_dump(), sort_keys=True)
+            if state.store._one('''SELECT 1 FROM router_bindings b JOIN router_operations o ON o.session_id=b.id
+                    WHERE b.org=? AND b.device_id=? AND b.creation_scope=?
+                    AND (o.state IN ('prepared','unknown') OR (o.turn_id IS NOT NULL AND o.finished=0)) LIMIT 1''',
+                    (device.org, device.device_id, scope)):
+                raise GateError(409, 'session_recovery_pending', 'Сначала требуется завершить прежний ход')
+        if plan and resume:
+            if state.store._one('''SELECT 1 FROM router_operations WHERE session_id=? AND
+                    (state IN ('prepared','unknown') OR (turn_id IS NOT NULL AND finished=0)) LIMIT 1''',
+                    (resume.get('id'),)):
+                raise GateError(409, 'session_recovery_pending', 'Сначала требуется завершить прежний ход')
+            if (resume['model'] != model or resume['route'] != route
+                    or resume['node_id'] not in plan.nodes or not resume.get('id')):
+                raise GateError(403, 'policy_denied', 'resume требует прежнего маршрута и модели')
+            _transition(plan, 'session_create')
+        if not plan and not any(m['route_id'] == route and m['model'] == model and m.get('enabled', True)
+                                for m in state.bodies[device.org]['models']):
+            raise GateError(422, 'model_unavailable', 'Модель недоступна, безопасная замена не подтверждена',
+                            phase='session_create', outcome='not_sent')
+        _selection(state, device, target, route)
+        for role in body.agents:
+            if role.model and role.model != 'inherit':
+                _selection(state, device, role.model, route)
+        return target, plan, org.sdk_tools, model_policy(org, route, target)
+
+
 def _policy(state, device, binding, request, require_model=True, require_sdk=True):
     if require_model:
         _selection(state, device, binding["model"], binding["route"])
@@ -350,15 +462,9 @@ async def agent_sessions(request: Request, device: Device = Depends(require_devi
                          "sdkSessionId is returned by session listing/events, not by creation.")
 async def agent_session_create(body: GateAgentSessionCreate, request: Request, device: Device = Depends(require_device)):
     state = await ready_gate(request)
-    if body.sdkTools is not None and not permitted(body.sdkTools, org_of(state, device).sdk_tools):
-        raise GateError(403, 'policy_denied', 'SDK tools не разрешены организацией')
-    route, model = _selection(state, device, body.model)
-    for role in body.agents:
-        if role.model and role.model != "inherit":
-            _selection(state, device, role.model, route)
-    check_data_class(state, device, request, route)
-    status, raw = await state.routing.create(device, route, model, body.model_dump(exclude_none=True), state.settings.ATLAS_GATE_AGENT_SESSIONS_PER_DEVICE, request.headers.get("idempotency-key"), sdk_policy=org_of(state, device).sdk_tools,
-        reasoning_policy=model_policy(org_of(state, device), route, model))
+    status, raw = await state.routing.create(
+        device, None, None, body.model_dump(exclude_none=True), state.settings.ATLAS_GATE_AGENT_SESSIONS_PER_DEVICE,
+        request.headers.get("idempotency-key"), selection=_CreateSelection(state, device, request, body))
     import httpx
     response = _response(httpx.Response(status, content=raw))
     response.headers.update(state.routing.creation_headers(
@@ -372,7 +478,10 @@ async def agent_session_create(body: GateAgentSessionCreate, request: Request, d
 async def agent_prompt(sid: str, body: PromptRequest, request: Request, device: Device = Depends(require_device)):
     state = gate(request)
     binding = state.routing.get(sid, device)
-    _policy(state, device, binding, request)
+    # An already admitted prompt retains its exact receipt after a model
+    # withdrawal. Revoked grants still deny access before any Router I/O.
+    _configured(state, device, binding['route'], binding['model'])
+    _policy(state, device, binding, request, require_model=False)
     binding = await state.routing.recover_boot(binding)
     mode = request.query_params.get("mode", "sse")
     if mode not in ("", "sse", "async"):
@@ -382,7 +491,8 @@ async def agent_prompt(sid: str, body: PromptRequest, request: Request, device: 
     validate_prompt(body, node_attachments(state.nodes.snapshots.get(binding['node_id'])))
     def validate_admission():
         validate_account()
-        _policy(state, device, binding, request)
+        _configured(state, device, binding['route'], binding['model'])
+        _policy(state, device, binding, request, require_model=not change)
         if body.adaptiveFiles and not _adaptive_offer(binding):
             raise GateError(409, 'adaptive_files_not_negotiated', 'Ход не согласовал адаптивные файлы')
         if body.adaptiveFiles and body.adaptiveFiles.bootId != binding['boot_id']:
@@ -402,10 +512,33 @@ async def agent_prompt(sid: str, body: PromptRequest, request: Request, device: 
             inventory_id=request.headers.get('x-atlas-recovery-inventory'),
             generation=integer('x-atlas-recovery-generation'),
             control_epoch=integer('x-atlas-control-epoch'), db=state.store._db)
-    operation, fresh = state.operations.begin(device, binding, "POST", _path(binding, "/prompt"), body.model_dump(),
-        request.headers.get("idempotency-key"), body.id, day, org_of(state, device).quota.agent_turns_per_day, state.nodes,
-        validate_new=validate_admission,
-        body_digest=body_sha256(await request.json()))
+        if change:
+            if state.store._db.execute('''SELECT 1 FROM router_operations WHERE session_id=? AND
+                    (state IN ('prepared','unknown') OR (turn_id IS NOT NULL AND finished=0)) LIMIT 1''',
+                    (sid,)).fetchone():
+                raise GateError(409, 'session_recovery_pending', 'Сначала требуется завершить прежний ход')
+            if binding['node_id'] not in change.nodes:
+                raise GateError(403, 'policy_denied', 'Замена требует подтверждения прежнего аккаунта')
+            _transition(change, 'prompt')
+    digest = body_sha256(await request.json())
+    key = request.headers.get("idempotency-key")
+    # Read revocation outside Operations.begin's non-reentrant Store lock.
+    # No await between plan sampling and the atomic reservation.
+    state.publish_models_if_changed()
+    change = _published_plan(state, device, binding['route'], binding['model'])
+    try:
+        operation, fresh = state.operations.begin(device, binding, "POST", _path(binding, "/prompt"), body.model_dump(),
+            key, body.id, day, org_of(state, device).quota.agent_turns_per_day, state.nodes,
+            validate_new=validate_admission, body_digest=digest)
+    except GateError as error:
+        if error.code == 'model_transition_required':
+            # Late packets must remain fenced even after the original model
+            # comes back. resolve_prompt atomically rechecks admission.
+            proof = state.operations.resolve_prompt(device, binding, key or f'prompt:{sid}:{body.id}', body.id, digest)
+            if proof.get('outcome') != 'not_sent' or proof.get('sealed') is not True:
+                raise GateError(409, 'command_outcome_unknown', 'Сначала требуется сверить исходный ход') from error
+            error.extra['recovery'] = proof
+        raise
     response = await _deliver_operation(state, binding, operation, fresh,
                                        body.model_dump_json().encode(), {"mode": "async"})
     if response.status_code >= 400:
@@ -804,6 +937,14 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
                         or binding["boot_id"] != op["boot_id"]
                         or "durable_commands" not in info.get("capabilities", [])):
                     raise _tool_result_pending(op)
+                if op['path'].endswith('/prompt'):
+                    state.publish_models_if_changed()
+                    allowed = {m['model'] for m in state.bodies.get(binding['org'], {}).get('models', [])
+                               if m['route_id'] == binding['route'] and m.get('enabled', True)}
+                    roles = {a['model'] for a in json.loads(binding['roles'])
+                             if a.get('model') not in ('', None, 'inherit')}
+                    if binding['model'] not in allowed or not roles.issubset(allowed):
+                        raise _tool_result_pending(op)
                 if stop_owner and not turn_stop.supported(state.nodes, binding):
                     raise _tool_result_pending(op)
                 if tool_result_turn is not None:

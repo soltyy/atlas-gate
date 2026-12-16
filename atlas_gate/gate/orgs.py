@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import StrictBool, BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from ..reasoning import ReasoningPolicy, ReasoningCapabilities
 from ..pricing import Schedule
 
@@ -33,7 +33,30 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ModelFallback(_Strict):
+    enabled: StrictBool = True
+    defaultModel: str = ""
+    replacements: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def valid_pairs(self):
+        names = [*self.replacements, *self.replacements.values()]
+        if any(not x or x.strip() != x for x in names) or self.defaultModel.strip() != self.defaultModel:
+            raise ValueError("пустая модель или лишние пробелы в замене")
+        done = set()
+        for start in self.replacements:
+            seen, target = set(), start
+            while target in self.replacements and target not in done:
+                if target in seen:
+                    raise ValueError("цикл замены моделей")
+                seen.add(target)
+                target = self.replacements[target]
+            done.update(seen)
+        return self
+
+
 class Route(_Strict):
+    modelFallback: ModelFallback | None = Field(default=None, exclude_if=lambda value: value is None)
     id: str
     kind: Literal["gateway", "router-agent", "local"]
     protocol: Literal["openai", "anthropic", "atlas-agent"]
@@ -225,6 +248,17 @@ class OrgConfig(_Strict):
                 raise ValueError(f"маршрут {r.id}: класс {r.max_data_class!r} не в policy.data_classes")
             if r.kind == "gateway" and (not r.upstream_url or not r.key_env):
                 raise ValueError(f"маршрут {r.id}: у gateway-маршрута обязательны upstream_url и key_env")
+            if r.modelFallback:
+                if r.kind != "router-agent":
+                    raise ValueError("замена моделей допустима только на маршруте Router")
+                policy = r.modelFallback
+                selected = set(policy.replacements) | set(policy.replacements.values())
+                if policy.defaultModel:
+                    selected.add(policy.defaultModel)
+                for name in selected:
+                    entries = [m for m in self.models if m.route_id == r.id and m.model == name]
+                    if len(entries) != 1 or not entries[0].enabled:
+                        raise ValueError(f"{r.id}: модель замены {name} не разрешена однозначно")
         seen_agents: set[tuple[str, str]] = set()
         for a in self.agents:
             if (a.id, a.version) in seen_agents:

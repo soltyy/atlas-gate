@@ -24,7 +24,7 @@ TTL_SECONDS = 604800
 
 
 def build_body(org: OrgConfig, public_url: str, down_routes: set[str],
-               agent_ids: set[str] | None, attachment_caps=None) -> tuple[dict[str, Any], list[str]]:
+               agent_ids: set[str] | dict[str, set[str]] | None, attachment_caps=None) -> tuple[dict[str, Any], list[str]]:
     """Тело профиля без метаданных версии.
 
     Маршруты клиенту — только id, kind, protocol, base_url (гейт) и region; адрес апстрима, имя переменной
@@ -51,7 +51,7 @@ def build_body(org: OrgConfig, public_url: str, down_routes: set[str],
                 continue
         elif agent_ids is None:
             warnings.append(f"модель {m.model} ({m.route_id}) не сверена: список подписки недоступен")
-        elif m.model not in agent_ids:
+        elif m.model not in (agent_ids.get(m.route_id, set()) if isinstance(agent_ids, dict) else agent_ids):
             warnings.append(f"модель {m.model} ({m.route_id}) не отдана: её нет у роутера")
             continue
         models.append(dict(route_id=m.route_id, **project_model(m, (attachment_caps or {}).get((m.route_id, m.model)), route.kind if route else "gateway")))

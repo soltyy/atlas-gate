@@ -63,6 +63,9 @@ class GateState:
         self.nodes = Nodes(s.ATLAS_GATE_NODES_FILE, self.store, self.channel,
                            upload_bytes_per_second=s.ATLAS_GATE_UPLOAD_BYTES_PER_SECOND)
         self.routing = Routing(self.store, self.nodes)
+        from .model_fallback import ModelCatalog
+        self.model_catalog = ModelCatalog(self.store)
+        self._catalog_stamp = None
         self.operations = Operations(self.store)
         from .question_answers import Answers
         self.question_answers = Answers(self.store)
@@ -225,69 +228,8 @@ class GateState:
             warnings: dict[str, list[str]] = {}
             bodies: dict[str, dict[str, Any]] = {}
             for org in orgs.values():
-                down = {r.id for r in org.routes
-                        if r.kind == "gateway" and (not r.enabled or not self.route_keyed.get((org.id, r.id)))}
-                org_agent_ids = self.nodes.model_ids(org.id, [r.id for r in org.routes if r.kind == "router-agent"])
-                from .attachments import route_attachments
-                caps = {(m.route_id, m.model): route_attachments(self, org.id, m.route_id, m.model)
-                        for m in org.models if (r := org.route(m.route_id)) and r.kind == 'router-agent'}
-                body, warn = build_body(org, self.public_url, down, org_agent_ids if agent_ids is not None else None, caps)
-                from .transport_recovery import CAPABILITY
-                body['transportRecovery'] = dict(CAPABILITY)
-                body['commandRecovery'] = {'version': 1, 'protocol': 'admission-fence-v1', 'scope': 'prompt',
-                    'resolvePath': '/harness/agent/sessions/{sessionId}/commands/reconcile',
-                    'canonicalBody': 'json-sort-keys-compact-utf8-v1', 'lateAdmissionBlocked': True,
-                    'requiresNewIntent': True}
-                body['toolResultRecovery'] = {
-                    'version': 1,
-                    'statusPath': '/harness/agent/sessions/{sessionId}/turns/{turnId}/tool-result-recovery',
-                    'turnStatusPath': '/harness/agent/sessions/{sessionId}/turns/{turnId}',
-                    'retryTurnHeader': 'X-Atlas-Tool-Result-Turn',
-                    'canonicalBody': 'json-sort-keys-compact-utf8-v1',
-                    'initialAdmission': {'version': 1, 'proofField': 'admissionProof',
-                                         'proofHeader': 'X-Atlas-Tool-Result-Admission',
-                                         'queryParam': 'initialAdmission',
-                                         'registeredField': 'operationRegistered'},
-                }
-                from .question_answers import SUBMIT_PATH, STATUS_PATH
-                body['questionAnswers'] = {'version': 1, 'scope': 'pinned_node',
-                    'requiresSessionNegotiation': True, 'submitPath': SUBMIT_PATH,
-                    'statusPath': STATUS_PATH, 'bodyHash': 'sha256-original-http-body-utf8'}
-                from .recovery import CAPABILITY as RECOVERY_CAPABILITY
-                from .api_attempts import api_attempt_contract
-                body['sessionRecoveryCoordinator'] = dict(RECOVERY_CAPABILITY)
-                body['apiAttemptRecovery'] = api_attempt_contract()
-                for model in body['models']:
-                    model.setdefault('sessionRecovery', None)
-                    model.setdefault('steering', None)
-                    model.setdefault('questionAnswers', None)
-                    route = org.route(model['route_id'])
-                    if route and route.kind == 'router-agent':
-                        model.update(self.context_windows.project(org.id,route.id,model['model']))
-                        from .reasoning import project_capabilities
-                        model['reasoningCapabilities'] = project_capabilities(self, org.id, route.id, model['model'])
-                        model['sessionRecovery'] = self.project_recovery(org.id, route.id, model['model'])
-                        model['steering'] = self.project_steering(org.id, route.id, model['model'])
-                        model['questionAnswers'] = self.project_question_answers(org.id, route.id, model['model'])
-                    options = [info.get('sdkTools') or {} for node_id, info in self.nodes.snapshots.items()
-                        if self.nodes.config[node_id].enabled and org.id in self.nodes.config[node_id].orgs
-                        and model['route_id'] in self.nodes.config[node_id].routes
-                        and model['model'] in {m.get('value') for m in info.get('models', [])}]
-                    modes = sorted({mode for c in options for mode in c.get('webSearch', {}).get('modes', [])
-                        if org.sdk_tools.webSearch == 'live' or org.sdk_tools.webSearch == mode})
-                    model['sdkTools'] = {'version':1, 'webSearch':{'modes':modes, 'supported':bool(modes),
-                        'executor':'sdk', 'accountAccess':'unknown'}, 'files':{'supported':org.sdk_tools.files and
-                        any(c.get('files', {}).get('supported') is True for c in options),
-                        'executor':'router', 'invocation':'sdk', 'processing':'isolated-python-v1'}}
-                    model['sdkTools']['imageGeneration'] = {
-                        'supported': org.sdk_tools.imageGeneration and any(
-                            c.get('imageGeneration', {}).get('supported') is True for c in options),
-                        'artifacts': 'session-media-v1', 'accountAccess': 'unknown'}
-                    if route and route.kind == 'gateway':
-                        configured = next((m for m in org.models if m.route_id == route.id and m.model == model['model']), None)
-                        model['sdkTools']['imageGeneration'] = {
-                            'supported': bool(org.sdk_tools.imageGeneration and configured and configured.image_generation and route.protocol == 'openai'),
-                            'executor': 'api', 'billing': 'api', 'accountAccess': 'unknown'}
+                self.model_catalog.bootstrap(self.nodes, org)
+                body, warn = self._project_body(org, catalog_available=agent_ids is not None)
                 for w in warn:
                     log.warning("профиль %s: %s", org.id, w)
                 row = publish(self.store, self.key, org.id, body, dump(org))
@@ -296,8 +238,98 @@ class GateState:
                 warnings[org.id] = warn
                 bodies[org.id] = body
             self.orgs, self.org_errors, self.warnings, self.bodies = orgs, errors, warnings, bodies
+            self._catalog_stamp = self._current_catalog_stamp()
             self.ready.set()
             return {"orgs": versions, "errors": errors, "warnings": warnings, "upstreams": dict(self.upstreams)}
+
+    def _project_body(self, org, *, catalog_available=True):
+        down = {r.id for r in org.routes
+                if r.kind == "gateway" and (not r.enabled or not self.route_keyed.get((org.id, r.id)))}
+        org_agent_ids = {r.id: self.nodes.model_ids(org.id, [r.id])
+                         for r in org.routes if r.kind == 'router-agent'}
+        from .attachments import route_attachments
+        caps = {(m.route_id, m.model): route_attachments(self, org.id, m.route_id, m.model)
+                for m in org.models if (r := org.route(m.route_id)) and r.kind == 'router-agent'}
+        body, warn = build_body(org, self.public_url, down, org_agent_ids if catalog_available else None, caps)
+        from .transport_recovery import CAPABILITY
+        body['transportRecovery'] = dict(CAPABILITY)
+        body['commandRecovery'] = {'version': 1, 'protocol': 'admission-fence-v1', 'scope': 'prompt',
+            'resolvePath': '/harness/agent/sessions/{sessionId}/commands/reconcile',
+            'canonicalBody': 'json-sort-keys-compact-utf8-v1', 'lateAdmissionBlocked': True,
+            'requiresNewIntent': True}
+        body['toolResultRecovery'] = {
+            'version': 1,
+            'statusPath': '/harness/agent/sessions/{sessionId}/turns/{turnId}/tool-result-recovery',
+            'turnStatusPath': '/harness/agent/sessions/{sessionId}/turns/{turnId}',
+            'retryTurnHeader': 'X-Atlas-Tool-Result-Turn',
+            'canonicalBody': 'json-sort-keys-compact-utf8-v1',
+            'initialAdmission': {'version': 1, 'proofField': 'admissionProof',
+                                 'proofHeader': 'X-Atlas-Tool-Result-Admission',
+                                 'queryParam': 'initialAdmission',
+                                 'registeredField': 'operationRegistered'},
+        }
+        from .question_answers import SUBMIT_PATH, STATUS_PATH
+        body['questionAnswers'] = {'version': 1, 'scope': 'pinned_node',
+            'requiresSessionNegotiation': True, 'submitPath': SUBMIT_PATH,
+            'statusPath': STATUS_PATH, 'bodyHash': 'sha256-original-http-body-utf8'}
+        from .recovery import CAPABILITY as RECOVERY_CAPABILITY
+        from .api_attempts import api_attempt_contract
+        body['sessionRecoveryCoordinator'] = dict(RECOVERY_CAPABILITY)
+        body['apiAttemptRecovery'] = api_attempt_contract()
+        for model in body['models']:
+            model.setdefault('sessionRecovery', None)
+            model.setdefault('steering', None)
+            model.setdefault('questionAnswers', None)
+            route = org.route(model['route_id'])
+            if route and route.kind == 'router-agent':
+                model.update(self.context_windows.project(org.id,route.id,model['model']))
+                from .reasoning import project_capabilities
+                model['reasoningCapabilities'] = project_capabilities(self, org.id, route.id, model['model'])
+                model['sessionRecovery'] = self.project_recovery(org.id, route.id, model['model'])
+                model['steering'] = self.project_steering(org.id, route.id, model['model'])
+                model['questionAnswers'] = self.project_question_answers(org.id, route.id, model['model'])
+            options = [info.get('sdkTools') or {} for node_id, info in self.nodes.snapshots.items()
+                if self.nodes.config[node_id].enabled and org.id in self.nodes.config[node_id].orgs
+                and model['route_id'] in self.nodes.config[node_id].routes
+                and model['model'] in {m.get('value') for m in info.get('models', [])}]
+            modes = sorted({mode for c in options for mode in c.get('webSearch', {}).get('modes', [])
+                if org.sdk_tools.webSearch == 'live' or org.sdk_tools.webSearch == mode})
+            model['sdkTools'] = {'version':1, 'webSearch':{'modes':modes, 'supported':bool(modes),
+                'executor':'sdk', 'accountAccess':'unknown'}, 'files':{'supported':org.sdk_tools.files and
+                any(c.get('files', {}).get('supported') is True for c in options),
+                'executor':'router', 'invocation':'sdk', 'processing':'isolated-python-v1'}}
+            model['sdkTools']['imageGeneration'] = {
+                'supported': org.sdk_tools.imageGeneration and any(
+                    c.get('imageGeneration', {}).get('supported') is True for c in options),
+                'artifacts': 'session-media-v1', 'accountAccess': 'unknown'}
+            if route and route.kind == 'gateway':
+                configured = next((m for m in org.models if m.route_id == route.id and m.model == model['model']), None)
+                model['sdkTools']['imageGeneration'] = {
+                    'supported': bool(org.sdk_tools.imageGeneration and configured and configured.image_generation and route.protocol == 'openai'),
+                    'executor': 'api', 'billing': 'api', 'accountAccess': 'unknown'}
+        self.model_catalog.project(self.nodes, org, body)
+        return body, warn
+
+    def _current_catalog_stamp(self):
+        from .model_fallback import catalog_key
+        return tuple((nid, catalog_key(info)) for nid, info in sorted(self.nodes.snapshots.items())
+                     if 'modelCatalog' in info)
+
+    def publish_models_if_changed(self):
+        """Project the existing probe result once. No new SDK or HTTP I/O."""
+        current = self._current_catalog_stamp()
+        if self._catalog_stamp == current:
+            return
+        self.context_windows.catalog()
+        bodies = {}
+        for org in self.orgs.values():
+            body, warnings = self._project_body(org)
+            row = publish(self.store, self.key, org.id, body, dump(org))
+            self.snapshot(org, int(row['profile_version']))
+            self.warnings[org.id] = warnings
+            bodies[org.id] = body
+        self.bodies = bodies
+        self._catalog_stamp = current
 
     def project_recovery(self, org_id, route_id, model):
         # Exact node and boot, never a union of capabilities across providers.
@@ -330,6 +362,7 @@ class GateState:
         """Метаданные меняются без пересоздания агентов, сессий и org config."""
         import copy
         async with self._reload_lock:
+            self.publish_models_if_changed()
             bodies = copy.deepcopy(self.bodies)
             for org in self.orgs.values():
                 body = bodies.get(org.id)

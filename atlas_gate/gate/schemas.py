@@ -189,6 +189,9 @@ class SessionScope(BaseModel):
 
 
 class GateAgentSessionCreate(BaseModel):
+    # Signed model selection at Gate. These fields never reach /v1/sessions.
+    routeId: str | None = Field(default=None, min_length=1, max_length=200)
+    modelReplacementRevision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     # Omitted/false must preserve the exact pre-#164 fingerprint and Router wire.
     interactiveDelegation: StrictBool = Field(default=False, exclude_if=lambda value: value is False)
     sessionScope: SessionScope | None = None

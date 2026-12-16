@@ -317,7 +317,9 @@ class Nodes:
             self.probe_errors.pop(node_id, None)
             if isinstance(info.get("quota"), dict):
                 self.observe_event(node_id, dict(info["quota"], type="rate_limit"))
-            if info["models"]:
+            from .model_fallback import authoritative
+            # A static or partial answer cannot replace the last complete picker.
+            if info["models"] and (node_id not in self.catalog or 'modelCatalog' not in info or authoritative(info)):
                 self.catalog[node_id] = info["models"]
                 if self.store is not None:
                     self.store._exec("INSERT INTO router_catalogs VALUES (?,?) ON CONFLICT(node_id) DO UPDATE SET models=excluded.models", (node_id, json.dumps(info["models"])))
