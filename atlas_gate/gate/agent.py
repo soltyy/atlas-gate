@@ -25,7 +25,7 @@ from .receipts import file_upload_path
 from . import idle_files, turn_stop
 from .token_usage import accountable_terminal
 from .turn_feed import TurnFeed, feed_key, stream_pages
-from .child_reports import public_report
+from .child_reports import check_grant, public_report
 
 log = logging.getLogger("atlas_gate")
 
@@ -154,11 +154,28 @@ class _CreateSelection:
                 _configured(state, device, route, role.model)
         return org
 
+    def report_grant(self):
+        # The SDK subagent name is not an organisation role. Only sessionScope
+        # can bind an agent managed by Gate. Preserve that distinction on removal.
+        agent = None
+        if self.body.sessionScope:
+            org = org_of(self.state, self.device)
+            agent = next((a for a in org.agents if a.id == self.body.sessionScope.agentId), None)
+        tools = set()
+        if agent:
+            allowed = set(agent.tools_allowlist)
+            declared = {name for role in self.body.agents for name in (role.tools or [])}
+            tools = declared if '*' in allowed else declared & allowed
+        return json.dumps(dict(user=self.device.user_id, agent=agent.id if agent else None,
+                               tools=sorted(tools)), sort_keys=True)
+
     def requested(self, old):
         state, device, body = self.state, self.device, self.body
         if old:
             if old['org'] != device.org or old['device_id'] != device.device_id:
                 raise GateError(404, 'not_found', 'сессия не найдена')
+            if _protected_history(old):
+                check_grant(old, device, org_of(state, device))
             route = old['route']
             model = json.loads(old['model_replacement'] or '{}').get('requestedModel', old['model'])
             self._authorize(route, old['model'])
@@ -186,6 +203,10 @@ class _CreateSelection:
     def resolve(self, route, model, resume):
         state, device, body = self.state, self.device, self.body
         org = self._authorize(route, model)
+        # A caller cannot restore the old history under an unscoped or legacy
+        # CREATE to bypass a grant that has since been withdrawn.
+        if resume and _protected_history(resume):
+            check_grant(resume, device, org)
         state.publish_models_if_changed()
         plan = _published_plan(state, device, route, model)
         if body.modelReplacementRevision and (not plan or plan.public['revision'] != body.modelReplacementRevision):
@@ -219,8 +240,16 @@ class _CreateSelection:
         return target, plan, org.sdk_tools, model_policy(org, route, target)
 
 
+def _protected_history(binding):
+    # A legacy successor may still resume history containing private reports.
+    # This never grants the successor permission to create new reports.
+    return bool(binding.get('child_reports') or binding.get('report_grant'))
+
+
 def _policy(state, device, binding, request, require_model=True, require_sdk=True):
     if require_model:
+        if _protected_history(binding):
+            check_grant(binding, device, org_of(state, device))
         _selection(state, device, binding["model"], binding["route"])
         for role in json.loads(binding["roles"]):
             if role.get("model") not in (None, "", "inherit"):
@@ -238,28 +267,57 @@ def _path(binding, suffix=""):
     return "/v1/sessions/" + quote(binding["local_id"], safe="") + suffix
 
 
-async def _report_access(state, binding, device, request):
-    # A long poll or a stream may outlive its original authorisation. Only
-    # readers of report events / offers need this additional local check.
+async def _report_access(state, binding, device, request, *, derived=False, project=True):
+    # An ordinary answer/tool/receipt can quote private child data. A read may
+    # outlive its grant, including between two yields from the same SSE page.
     active = await require_device(request)
     if (active.device_id, active.org, active.user_id) != (device.device_id, device.org, device.user_id):
         raise GateError(403, 'policy_denied', 'Владелец отчёта изменился')
     current = state.routing.get(binding['id'], active, include_closed=True)
-    if (any(current[k] != binding[k] for k in ('node_id', 'local_id', 'sdk_alias', 'route', 'model'))
+    if (any(current[k] != binding[k] for k in ('node_id', 'local_id', 'sdk_alias', 'route', 'model', 'resume_sdk_id'))
             or binding['sdk_id'] is not None and current['sdk_id'] != binding['sdk_id']):
         raise GateError(409, 'router_identity_mismatch', 'Привязка отчёта изменилась во время чтения')
-    _policy(state, active, current, request, require_model=False, require_sdk=False)
+    if derived:
+        if any(current.get(k) != binding.get(k) for k in ('child_reports', 'report_grant', 'creation_scope')):
+            raise GateError(409, 'router_identity_mismatch', 'Изменился владелец отчётов')
+        check_grant(current, active, org_of(state, active))
+    _policy(state, active, current, request, require_model=False, require_sdk=derived)
     node_id = current['node_id']
     if state.nodes.revoked(node_id):
         raise GateError(403, 'policy_denied', 'Узел отчёта отозван')
     from .steering import bound_capability
-    offer = json.loads(current.get('response') or '{}').get('steering')
     observed = state.nodes.snapshots.get(node_id) or {}
+    if derived and (binding['boot_id'] != current['boot_id']
+                    or observed.get('bootId') not in (None, current['boot_id'])):
+        raise GateError(409, 'router_identity_mismatch', 'Поколение источника изменилось во время чтения')
+    if not project and (binding['sdk_id'] is not None or current['sdk_id'] is None):
+        return False  # Ordinary historical evidence does not require an active model.
+    offer = json.loads(current.get('response') or '{}').get('steering')
     if (current['status'] != 'ready' or current['boot_id'] != binding['boot_id']
             or observed.get('bootId') != current['boot_id']
             or not bound_capability(offer, current).get('childReportV1')
             or not bound_capability(observed.get('steering'), current).get('childReportV1')):
         return False
+    if binding['sdk_id'] is None and current['sdk_id'] is not None:
+        # A concurrent reader filled the ID but this page did not carry its own
+        # session event. Confirm the exact transport once, then recheck access.
+        proof = await state.nodes.request(node_id, 'GET', _path(binding, '/reconcile'),
+                                          expected_boot=binding['boot_id'])
+        try:
+            saved = proof.json() if proof.status_code == 200 else None
+        except ValueError:
+            saved = None
+        if (not isinstance(saved, dict) or saved.get('nodeId') != node_id
+                or saved.get('id') != binding['local_id'] or saved.get('bootId') != binding['boot_id']
+                or saved.get('closed', False) is not False or saved.get('sdkSessionId') != current['sdk_id']):
+            raise GateError(409, 'router_identity_mismatch', 'История SDK отчёта не подтверждена')
+        from .input_recovery import validate
+        validate(saved.get('inputRecovery'), binding['local_id'], current['sdk_id'])
+        state.routing.confirm_native(current, current['sdk_id'])
+        # Pin the verified first fill for this stream, not a new identity
+        # observation or an extra Router round trip per subsequent event.
+        binding['sdk_id'] = current['sdk_id']
+        return await _report_access(state, binding, active, request, derived=derived, project=project)
     try:
         _policy(state, active, current, request)
     except GateError as denied:
@@ -270,6 +328,7 @@ async def _report_access(state, binding, device, request):
 
 
 async def _events(state, binding, turn, device, after=0, wait=0):
+    requested, old_boot = binding, binding['boot_id']
     binding = await state.routing.recover_boot(binding)
     context_order = time.time_ns()
     response = await state.nodes.request(binding["node_id"], "GET", _path(binding, f"/turns/{quote(turn, safe='')}/events"), params={"after": after, "wait": wait}, expected_boot=binding["boot_id"])
@@ -287,6 +346,13 @@ async def _events(state, binding, turn, device, after=0, wait=0):
     if response.status_code >= 400:
         return response, None
     doc = await _apply_event_page(state, binding, turn, device, response.json(), context_order)
+    if _protected_history(requested) and binding['boot_id'] != old_boot:
+        # Only the proof from our own recover_boot + successful bound read can
+        # advance this observer. Never accept a racing database change as proof.
+        if (requested['boot_id'] not in (old_boot, binding['boot_id'])
+                or requested['sdk_id'] not in (None, binding['sdk_id'])):
+            raise GateError(409, 'router_identity_mismatch', 'Изменился владелец страницы событий')
+        requested.update(boot_id=binding['boot_id'], sdk_id=binding['sdk_id'])
     return response, doc
 
 
@@ -471,18 +537,72 @@ async def _watch(state, binding, turn, device):
 @router.get("/harness/agent/sessions", response_model=SessionList, response_model_exclude_unset=True)
 async def agent_sessions(request: Request, device: Device = Depends(require_device)):
     state, result, cache = gate(request), [], {}
-    for binding in state.routing.list(device):
-        node = binding["node_id"]
-        if node not in cache:
+    bindings = state.routing.list(device)
+    # Only the current process can serve a live list. If the local observation
+    # is absent, pin the newest known binding and let request() probe as usual.
+    # An unconfirmed generation stays suspended, never retry all prior boots.
+    generations = {}
+    for binding in bindings:
+        if binding["boot_id"]:
+            generations.setdefault(binding["node_id"], {})[binding["boot_id"]] = None
+
+    async def read_node(node, boots):
+        boot = (state.nodes.snapshots.get(node) or {}).get("bootId") or next(reversed(boots))
+        if boot not in boots:
+            return
+        # Router checks both target headers before returning a list. A row
+        # from a different boot must never establish the initial SDK alias.
+        index = cache[node, boot] = {}
+        try:
+            response = await state.nodes.request(node, "GET", "/v1/sessions", expected_boot=boot)
+            if (response.status_code != 200 or response.headers.get("X-Atlas-Node", node) != node
+                    or response.headers.get("X-Atlas-Boot", boot) != boot):
+                return
+            doc = response.json()
+        except (GateError, ValueError):
+            return
+        if isinstance(doc, dict) and isinstance(doc.get("sessions"), list):
+            for row in doc["sessions"]:
+                if isinstance(row, dict) and isinstance(local := row.get("id"), str):
+                    index[local] = row if local not in index else None
+
+    async with asyncio.TaskGroup() as group:
+        for node, boots in generations.items():
+            group.create_task(read_node(node, boots))
+    active = await require_device(request)
+    if (active.device_id, active.org, active.user_id) != (device.device_id, device.org, device.user_id):
+        raise GateError(403, 'policy_denied', 'Владелец сессии изменился')
+    # Revalidate once per page, including previously filled aliases. Reads
+    # from different nodes can finish at different times during a rollover.
+    latest = {row['id']: row for row in state.routing.list(active)}
+    for binding in bindings:
+        current = latest.get(binding['id'])
+        if current is None:
+            continue
+        if _protected_history(current):
             try:
-                response = await state.nodes.request(node, "GET", "/v1/sessions")
-                cache[node] = response.json().get("sessions", []) if response.status_code == 200 else []
+                check_grant(current, active, org_of(state, active))
             except GateError:
-                cache[node] = []
-        info = next((s for s in cache[node] if s["id"] == binding["local_id"]), None)
+                result.append(dict(id=current['id'], model=current['model'],
+                                   state='session_suspended', sdkSessionId=None))
+                continue
+        observed = state.nodes.snapshots.get(binding['node_id']) or {}
+        if ((binding['node_id'], binding['boot_id']) in cache
+                and observed.get('bootId') not in (None, binding['boot_id'])
+                or any(current.get(key) != binding.get(key) for key in
+                       ('node_id', 'boot_id', 'local_id', 'sdk_alias', 'resume_sdk_id',
+                        'route', 'model', 'report_grant', 'child_reports', 'creation_scope'))
+                or binding['sdk_id'] is not None and current['sdk_id'] != binding['sdk_id']):
+            result.append(dict(id=current['id'], model=current['model'],
+                               state='session_suspended', sdkSessionId=None))
+            continue
+        info = cache.get((binding["node_id"], binding["boot_id"]), {}).get(binding["local_id"])
+        if info is not None and info.get("sdkSessionId"):
+            try:
+                state.routing.confirm_native(binding, info["sdkSessionId"])
+            except GateError:
+                info = None  # Do not publish a stale alias or hide unrelated sessions.
         if info is not None:
-            if info.get("sdkSessionId"):
-                state.store._exec("UPDATE router_bindings SET sdk_id=? WHERE id=?", (info["sdkSessionId"], binding["id"]))
             result.append(dict(info, id=binding["id"], sdkSessionId=binding["sdk_alias"] if info.get("sdkSessionId") else None))
         else:
             result.append({"id": binding["id"], "model": binding["model"], "state": "session_suspended", "sdkSessionId": binding["sdk_alias"] if binding["sdk_id"] else None})
@@ -529,6 +649,8 @@ async def agent_prompt(sid: str, body: PromptRequest, request: Request, device: 
     def validate_admission():
         validate_account()
         _configured(state, device, binding['route'], binding['model'])
+        if change and _protected_history(binding):
+            check_grant(binding, device, org_of(state, device))
         _policy(state, device, binding, request, require_model=not change)
         if body.adaptiveFiles and not _adaptive_offer(binding):
             raise GateError(409, 'adaptive_files_not_negotiated', 'Ход не согласовал адаптивные файлы')
@@ -598,6 +720,8 @@ async def agent_prompt(sid: str, body: PromptRequest, request: Request, device: 
                         disclose = await _report_access(state, binding, device, request)
                         out = public_report(binding, body.id, ev, disclose=disclose)
                     else:
+                        if _protected_history(binding):
+                            await _report_access(state, binding, device, request, derived=True, project=False)
                         out = {k: v for k, v in ev.items() if k != 'seq'}
                     yield {"data": json.dumps(out, ensure_ascii=False)}
                 after = doc["nextAfter"]
@@ -1537,8 +1661,11 @@ async def agent_events(sid: str, turn_id: str, request: Request, device: Device 
         raise GateError(422, "invalid_request", "after/wait должны быть неотрицательными числами")
     response, doc = await _read_event_page(state, binding, turn_id, device, after, min(wait, 30000),
                                             retry_window=3, verify_frontier=True)
-    if doc and any(ev.get('type') == 'subagent_report' for ev in doc['events']):
-        disclose = await _report_access(state, binding, device, request)
+    if doc and (_protected_history(binding) or any(ev.get('type') == 'subagent_report' for ev in doc['events'])):
+        derived = _protected_history(binding) and any(
+            ev.get('type') != 'subagent_report' for ev in doc['events'])
+        reports = any(ev.get('type') == 'subagent_report' for ev in doc['events'])
+        disclose = await _report_access(state, binding, device, request, derived=derived, project=reports)
         if doc.get('turnId') != turn_id:
             raise GateError(502, 'child_report_invalid', 'Отчёт другого хода')
         doc = dict(doc, events=[public_report(binding, turn_id, ev, disclose=disclose)
@@ -1562,6 +1689,8 @@ async def agent_turn_receipt(sid: str, turn_id: str, request: Request, device: D
     if terminal.get('type') in ('result', 'error'):
         state.store._exec('UPDATE router_operations SET finished=1,accounted=1 WHERE session_id=? AND turn_id=?',
                          (binding['id'], turn_id))
+    if _protected_history(binding):
+        await _report_access(state, binding, device, request, derived=True, project=False)
     return JSONResponse(terminal, headers={'Cache-Control': 'private, no-store'})
 
 

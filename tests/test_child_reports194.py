@@ -280,7 +280,15 @@ async def test_paired_disconnect_after_report_replays_same_turn_once(network, mo
         during.setattr(gate.nodes, 'request', switched)
         for endpoint in (metadata, path):
             output = await client.get(endpoint)
-            assert output.status_code == 200 and 'Question?' not in output.text
+            # Capabilities can be downgraded. A mixed page can quote
+            # the report in ordinary assistant output, so reject it in full.
+            if endpoint == metadata:
+                assert output.status_code == 200
+            else:
+                assert output.status_code == 409
+                assert output.json()['error']['code'] == 'router_identity_mismatch'
+                assert 'events' not in output.json()
+            assert 'Question?' not in output.text
             assert 'childReportV1' not in output.text
             assert gate.store._one('SELECT boot_id FROM router_bindings WHERE id=?', (sid,))['boot_id'] == 'successor'
             gate.store._exec('UPDATE router_bindings SET boot_id=? WHERE id=?', (offer['bootId'], sid))

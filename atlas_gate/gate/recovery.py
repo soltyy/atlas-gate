@@ -269,7 +269,7 @@ class Recovery:
                         db.execute("ROLLBACK")
                 raise
 
-    def authorize(self, device, request, session_id=None, *, native=False):
+    def authorize(self, device, request, session_id=None, *, native=False, disclose=False):
         current = self.store.device(device.device_id)
         if not current or current["org"] != device.org or current["revoked_at"] is not None:
             _fail("device_revoked", "Устройство отозвано или сменило владельца", 401)
@@ -295,8 +295,15 @@ class Recovery:
                                   (session_id, device.device_id, device.org))
         if not binding:
             _fail("not_found", "Исходная привязка не найдена", 404)
-        from .agent import _policy
-        _policy(self.state, device, binding, request, require_model=native, require_sdk=native)
+        from .agent import _policy, _protected_history
+        # A saved assistant answer can quote a private report. Historical
+        # disclosure still needs its role and tools, even without a native
+        # transport. Do not gate owner cancellation on these grants.
+        protected = disclose and _protected_history(binding)
+        if protected and not native:
+            from .child_reports import check_grant
+            check_grant(binding, device, org)
+        _policy(self.state, device, binding, request, require_model=native, require_sdk=native or protected)
         if self.state.nodes.revoked(binding["node_id"]):
             _fail("node_unavailable", "Исходный Router отозван", 403)
         return binding
@@ -410,7 +417,9 @@ class Recovery:
         inventory = self._inventory(body["inventoryId"], device)
         source = body["source"]
         api = source.get("kind") == "api_attempt"
-        binding = self.authorize(device, request, _source_id(source))
+        # POST /cases also returns a snapshot. Refuse an already withdrawn
+        # grant before reserving a case/key the caller cannot observe.
+        binding = self.authorize(device, request, _source_id(source), disclose=True)
         if (body["conversationId"] != inventory["conversation_id"] or body["branchId"] != inventory["logical_branch"]
                 or source.get("routeId") != binding["route"] or source.get("model") != binding["model"]
                 or (not api and source.get("historyAlias") != binding["sdk_alias"])):
@@ -1013,7 +1022,7 @@ class Recovery:
     async def observe(self, device, request, case_id):
         case = self._case(case_id, device, request)
         manifest = json.loads(case["manifest"])
-        binding = self.authorize(device, request, case["session_id"])
+        binding = self.authorize(device, request, case["session_id"], disclose=True)
         if "api_attempt" in binding:
             return await self._observe_api(device, request, case, manifest, binding)
         await self._reconcile_steps(case["branch_id"], device, request)
@@ -1227,12 +1236,16 @@ class Recovery:
                 native = await self._native_snapshot(case, binding, manifest, branch)
             except (GateError, ValueError):
                 pass
+        # Router I/O may outlive the reader's authorisation. Only refusal to
+        # restore transport can be downgraded to a historical, read-only plan.
         native_policy_error = None
-        if native:
-            try:
-                self.authorize(device, request, case["session_id"], native=True)
-            except GateError as failed:
-                native_policy_error = failed.code
+        try:
+            self.authorize(device, request, case["session_id"], native=bool(native), disclose=True)
+        except GateError as failed:
+            if not native:
+                raise
+            self.authorize(device, request, case["session_id"], disclose=True)
+            native_policy_error = failed.code
         with self.transaction() as db:
             current = db.execute("SELECT * FROM recovery_cases WHERE id=?", (case_id,)).fetchone()
             resolved = bool(current["resolved"]) or resolved
