@@ -25,6 +25,7 @@ from .receipts import file_upload_path
 from . import idle_files, turn_stop
 from .token_usage import accountable_terminal
 from .turn_feed import TurnFeed, feed_key, stream_pages
+from .child_reports import public_report
 
 log = logging.getLogger("atlas_gate")
 
@@ -235,6 +236,37 @@ def _policy(state, device, binding, request, require_model=True, require_sdk=Tru
 
 def _path(binding, suffix=""):
     return "/v1/sessions/" + quote(binding["local_id"], safe="") + suffix
+
+
+async def _report_access(state, binding, device, request):
+    # A long poll or a stream may outlive its original authorisation. Only
+    # readers of report events / offers need this additional local check.
+    active = await require_device(request)
+    if (active.device_id, active.org, active.user_id) != (device.device_id, device.org, device.user_id):
+        raise GateError(403, 'policy_denied', 'Владелец отчёта изменился')
+    current = state.routing.get(binding['id'], active, include_closed=True)
+    if (any(current[k] != binding[k] for k in ('node_id', 'local_id', 'sdk_alias', 'route', 'model'))
+            or binding['sdk_id'] is not None and current['sdk_id'] != binding['sdk_id']):
+        raise GateError(409, 'router_identity_mismatch', 'Привязка отчёта изменилась во время чтения')
+    _policy(state, active, current, request, require_model=False, require_sdk=False)
+    node_id = current['node_id']
+    if state.nodes.revoked(node_id):
+        raise GateError(403, 'policy_denied', 'Узел отчёта отозван')
+    from .steering import bound_capability
+    offer = json.loads(current.get('response') or '{}').get('steering')
+    observed = state.nodes.snapshots.get(node_id) or {}
+    if (current['status'] != 'ready' or current['boot_id'] != binding['boot_id']
+            or observed.get('bootId') != current['boot_id']
+            or not bound_capability(offer, current).get('childReportV1')
+            or not bound_capability(observed.get('steering'), current).get('childReportV1')):
+        return False
+    try:
+        _policy(state, active, current, request)
+    except GateError as denied:
+        if denied.status == 403:
+            return False  # Historical status only. No capability or report text.
+        raise
+    return True
 
 
 async def _events(state, binding, turn, device, after=0, wait=0):
@@ -465,6 +497,11 @@ async def agent_session_create(body: GateAgentSessionCreate, request: Request, d
     status, raw = await state.routing.create(
         device, None, None, body.model_dump(exclude_none=True), state.settings.ATLAS_GATE_AGENT_SESSIONS_PER_DEVICE,
         request.headers.get("idempotency-key"), selection=_CreateSelection(state, device, request, body))
+    if body.childReports and status == 200:
+        binding = state.routing.get(json.loads(raw)['id'], device, include_closed=True)
+        if not await _report_access(state, binding, device, request):
+            # Keep the immutable ACK. An old receipt no longer proves a live report channel.
+            raise GateError(409, 'router_identity_mismatch', 'Исходная сессия отчётов больше не подтверждена')
     import httpx
     response = _response(httpx.Response(status, content=raw))
     response.headers.update(state.routing.creation_headers(
@@ -557,7 +594,12 @@ async def agent_prompt(sid: str, body: PromptRequest, request: Request, device: 
                     yield {"data": json.dumps({"type": "error", "id": body.id, "kind": "session_suspended", "message": "события Router недоступны"})}
                     return
                 for ev in doc["events"]:
-                    yield {"data": json.dumps({k: v for k, v in ev.items() if k != "seq"}, ensure_ascii=False)}
+                    if ev.get('type') == 'subagent_report':
+                        disclose = await _report_access(state, binding, device, request)
+                        out = public_report(binding, body.id, ev, disclose=disclose)
+                    else:
+                        out = {k: v for k, v in ev.items() if k != 'seq'}
+                    yield {"data": json.dumps(out, ensure_ascii=False)}
                 after = doc["nextAfter"]
                 if doc["done"]:
                     return
@@ -1134,6 +1176,9 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
         validate(proof, binding['local_id'], sdk_id)
         if proof is not None:
             doc['inputRecovery'] = public(proof, binding)
+        if (suffix == '/sdk-tools' and doc.get('steering', {}).get('childReportV1') is True
+                and not await _report_access(state, binding, device, request)):
+            doc['steering'].pop('childReportV1')
         return JSONResponse(doc)
     return _response(response)
 
@@ -1492,6 +1537,12 @@ async def agent_events(sid: str, turn_id: str, request: Request, device: Device 
         raise GateError(422, "invalid_request", "after/wait должны быть неотрицательными числами")
     response, doc = await _read_event_page(state, binding, turn_id, device, after, min(wait, 30000),
                                             retry_window=3, verify_frontier=True)
+    if doc and any(ev.get('type') == 'subagent_report' for ev in doc['events']):
+        disclose = await _report_access(state, binding, device, request)
+        if doc.get('turnId') != turn_id:
+            raise GateError(502, 'child_report_invalid', 'Отчёт другого хода')
+        doc = dict(doc, events=[public_report(binding, turn_id, ev, disclose=disclose)
+                                if ev.get('type') == 'subagent_report' else ev for ev in doc['events']])
     return JSONResponse(doc) if doc is not None else _response(response)
 
 

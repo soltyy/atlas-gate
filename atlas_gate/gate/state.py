@@ -312,8 +312,15 @@ class GateState:
 
     def _current_catalog_stamp(self):
         from .model_fallback import catalog_key
-        return tuple((nid, catalog_key(info)) for nid, info in sorted(self.nodes.snapshots.items())
-                     if 'modelCatalog' in info)
+        from .steering import interactive_node
+        # A report offer can change independently of the model list. Never
+        # retain its old signed target, even on a node without modelCatalog.
+        stamp = []
+        for nid, info in sorted(self.nodes.snapshots.items()):
+            boot = info.get('bootId') if interactive_node(nid, info, reports=True) else None
+            if 'modelCatalog' in info or boot:
+                stamp.append((nid, catalog_key(info), boot))
+        return tuple(stamp)
 
     def publish_models_if_changed(self):
         """Project the existing probe result once. No new SDK or HTTP I/O."""

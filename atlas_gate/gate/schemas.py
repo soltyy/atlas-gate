@@ -194,6 +194,7 @@ class GateAgentSessionCreate(BaseModel):
     modelReplacementRevision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     # Omitted/false must preserve the exact pre-#164 fingerprint and Router wire.
     interactiveDelegation: StrictBool = Field(default=False, exclude_if=lambda value: value is False)
+    childReports: StrictBool = Field(default=False, exclude_if=lambda value: value is False)
     sessionScope: SessionScope | None = None
     adaptiveFiles: AdaptiveFilesOffer | None = None
     reasoning: ReasoningSettings | None = None

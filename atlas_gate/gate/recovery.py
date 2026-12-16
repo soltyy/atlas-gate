@@ -806,7 +806,11 @@ class Recovery:
                 if not isinstance(event, dict) or type(event.get("seq")) is not int or event["seq"] != cursor + 1:
                     _fail("recovery_event_gap", "В журнале Router обнаружен gap", 503)
                 cursor += 1
-                events.append(self._public_event(binding, event))
+                if event.get('type') == 'subagent_report':
+                    from .child_reports import public_report
+                    events.append(public_report(binding, turn_id, event))
+                else:
+                    events.append(self._public_event(binding, event))
             if cursor != data["nextAfter"] or cursor > end:
                 _fail("recovery_event_gap", "Cursor страницы не соответствует событиям", 503)
         terminal = self._public_event(binding, saved)

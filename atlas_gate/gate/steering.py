@@ -93,14 +93,15 @@ def capability(value):
     if not isinstance(attachments, dict) or any(type(attachments.get(k)) is not bool
                                                for k in ('images', 'documents')):
         return {'version': 1, 'supported': False}
+    interactive = value.get('childSteerV1') is True and value.get('interactiveDelegationV1') is True
     return {'version': 1, 'expectedTurnId': True, 'clientMessageId': True,
             'durableAbsorption': True, 'delivery': 'next_boundary',
             'requiredHeader': CONTRACT_HEADER,
             'requiredHeaders': {CONTRACT_HEADER: '1', TARGET_HEADER: value['targetBootId']},
             'targetNodeId': value['targetNodeId'], 'targetBootId': value['targetBootId'],
             **({'childSteerV1': True} if value.get('childSteerV1') is True else {}),
-            **({'interactiveDelegationV1': True} if value.get('childSteerV1') is True
-               and value.get('interactiveDelegationV1') is True else {}),
+            **({'interactiveDelegationV1': True} if interactive else {}),
+            **({'childReportV1': True} if interactive and value.get('childReportV1') is True else {}),
             'attachments': {k: attachments[k] for k in ('images', 'documents')}}
 
 
@@ -129,24 +130,33 @@ def bound_capability(value, binding):
                                              or caps['targetBootId'] != binding['boot_id']):
         return {'version': 1, 'supported': False}
     # Node discovery has no local session. A session must also have opted in.
-    if binding.get('local_id') and binding.get('interactive_delegation') != 1:
-        caps.pop('interactiveDelegationV1', None)
+    if binding.get('local_id'):
+        if binding.get('interactive_delegation') != 1:
+            caps.pop('interactiveDelegationV1', None)
+        if binding.get('child_reports') != 1 or not caps.get('interactiveDelegationV1'):
+            caps.pop('childReportV1', None)
     return caps
 
 
-def interactive_node(node_id, info):
+def interactive_node(node_id, info, *, reports=False):
     target = {'node_id': node_id, 'boot_id': info.get('bootId')}
-    return bound_capability(info.get('steering'), target).get('interactiveDelegationV1') is True
+    flag = 'childReportV1' if reports else 'interactiveDelegationV1'
+    return bound_capability(info.get('steering'), target).get(flag) is True
 
 
 async def confirm_creation(nodes, created, binding):
     """Same checks for the original CREATE and a recovered CREATE receipt."""
     interactive = binding.get('interactive_delegation') == 1
+    reports = binding.get('child_reports') == 1
     caps = bound_capability(created.get('steering'), binding)
+    if reports and caps.get('childReportV1') is not True:
+        raise ValueError('Child reports CREATE acknowledgement missing')
     if interactive and caps.get('interactiveDelegationV1') is not True:
         raise ValueError('Interactive delegation CREATE acknowledgement missing')
     if caps.get('supported') is not False:
         created['steering'] = await negotiate(nodes, binding)
+        if reports and created['steering'].get('childReportV1') is not True:
+            raise ValueError('Child reports not confirmed on the bound session')
         if interactive and created['steering'].get('interactiveDelegationV1') is not True:
             raise ValueError('Interactive delegation not confirmed on the bound session')
 
