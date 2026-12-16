@@ -31,7 +31,7 @@ def auth(creds):
     return {'Authorization': 'Bearer ' + creds['device_token']}
 
 
-async def run(router, sdk):
+async def run(router, sdk, *, stop_at_revoke=False):
     tests = router / 'tools' / 'interactive164'
     sys.path[:0] = [str(tests), str(tests.parent / 'child_steer162'), str(Path(__file__).resolve().parents[1]),
                     str(router / 'tests'), str(router)]
@@ -96,6 +96,18 @@ async def run(router, sdk):
                     assert 'childReportV1' not in (await http.get(prev + '/sdk-tools?steering=1')).json()['steering']
                     totals['legacy'] += 1
                     await http.delete(prev)
+                if stop_at_revoke and '/tasks/' in url and url.endswith('/stop'):
+                    # B's callback is pending while the parent waits. The
+                    # owner can still stop B, but cannot obtain protected data.
+                    async with reader_lock:
+                        with patch.object(org, 'agents', []):
+                            flow = capture['prefix'] + '/turns/' + capture['turn'] + '/events'
+                            totals['pending_events'] = (await http.get(flow)).status_code
+                            totals['pending_files'] = (await http.get(capture['prefix'] + '/files')).status_code
+                            stopped = await post(url, **options)
+                            assert stopped.status_code == 200
+                            totals['stop_while_revoked'] += 1
+                            return stopped
                 res = await post(url, **options)
                 if url == sessions:
                     capture['prefix'] = sessions + '/' + res.json()['id']
@@ -249,10 +261,17 @@ async def run(router, sdk):
 
     with tempfile.TemporaryDirectory(prefix='paired-216-access-') as tmp, \
             patch.object(child_steer_network, 'gate_for_router', paired), patch.object(fault216, 'lose_report_page', lost_page):
-        result = await scenario.run(Path(tmp), True)
+        result = await scenario.run(Path(tmp), True, stop=stop_at_revoke)
     print(json.dumps(dict(sdk=sdk, hashes=identities, totals=totals, failures=failures, checkpoints=checkpoints,
                           callbackStates=[v['state'] for v in result['receipts']], tcpCut=result['tcpCutRecovered'])))
-    assert checkpoints == ['P0','P1','P2','P3','replay'] and not failures, failures
+    if stop_at_revoke:
+        assert totals['stop_while_revoked'] == 1
+        assert totals['pending_events'] == totals['pending_files'] == 403
+        assert result['receipts'][-1]['state'] == 'cancelled'
+        assert not any(e['state'] == 'replied' for e in result['receipts'])
+        assert not failures
+    else:
+        assert checkpoints == ['P0','P1','P2','P3','replay'] and not failures, failures
 
 
 async def inspect_duplicate(router, sdk):
@@ -317,7 +336,11 @@ if __name__ == '__main__':
     cli = argparse.ArgumentParser()
     cli.add_argument('--router', type=Path, required=True)
     cli.add_argument('--sdk', choices=['codex','claude'], required=True)
-    cli.add_argument('--observe-duplicate', action='store_true')
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument('--observe-duplicate', action='store_true')
+    mode.add_argument('--stop-at-revoke', action='store_true')
     args = cli.parse_args()
-    execute = inspect_duplicate if args.observe_duplicate else run
-    asyncio.run(execute(args.router.resolve(), args.sdk))
+    if args.observe_duplicate:
+        asyncio.run(inspect_duplicate(args.router.resolve(), args.sdk))
+    else:
+        asyncio.run(run(args.router.resolve(), args.sdk, stop_at_revoke=args.stop_at_revoke))

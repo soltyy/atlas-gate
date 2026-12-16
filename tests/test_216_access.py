@@ -167,6 +167,41 @@ async def test_s06_device_revoked_while_reading_recovery_snapshot(recovery_http,
     assert not any(url.endswith(('/prompt','/tool_result','/apply')) for _,url,_ in nodes.calls)
 
 
+
+@pytest.mark.parametrize('path', ['files', 'media', 'documents', 'documents/page'])
+@pytest.mark.parametrize('mode', ['before', 'during', 'allowed'])
+@pytest.mark.parametrize('opted_in', [True, False])
+async def test_protected_history_files(upload_case, monkeypatch, path, mode, opted_in):
+    import httpx
+    import time
+    from .test_file_predispatch import BOOT, NODE, SID, URL
+
+    client, state, *_ = upload_case
+    state.nodes.snapshots[NODE] = dict(bootId=BOOT, nodeId=NODE, observed=time.monotonic())
+    owner = state.store._one('SELECT device_id FROM router_bindings WHERE id=?', (SID,))['device_id']
+    org = state.orgs['first']
+    role = SimpleNamespace(id='viewer', tools_allowlist=['read'], allowed_routes=['private-route'])
+    monkeypatch.setattr(org, 'agents', [role])
+    grant = dict(user=state.store.device(owner)['user_id'], agent=role.id, tools=['read'])
+    state.store._exec("UPDATE router_bindings SET sdk_id='native', child_reports=?,report_grant=? WHERE id=?",
+                      (int(opted_in), json.dumps(grant), SID))
+    calls = []
+
+    async def router(node, method, url, **options):
+        calls.append(url)
+        if mode == 'during':
+            role.tools_allowlist.clear()
+        return httpx.Response(200, json=dict(files=[], label='private-name'))
+
+    monkeypatch.setattr(state.nodes, 'request', router)
+    if mode == 'before':
+        role.tools_allowlist.clear()
+    response = await client.get(URL + '/' + path)
+    assert response.status_code == (200 if mode == 'allowed' else 403), response.text
+    assert ('private-name' in response.text) == (mode == 'allowed')
+    assert len(calls) == (0 if mode == 'before' else 1)
+
+
 @pytest.mark.parametrize('path', ['events', 'receipt'])
 @pytest.mark.parametrize('fault', ['device', 'agent', 'owner', 'closed', 'unchanged', 'race', 'restored'])
 async def test_s06_read_without_report_after_revocation(upload_case, monkeypatch, path, fault):

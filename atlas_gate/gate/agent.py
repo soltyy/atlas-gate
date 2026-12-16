@@ -1214,6 +1214,10 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
     # Revocation blocks further work, not observing/stopping/deleting owned work.
     control = method in ('GET', 'DELETE') or suffix == '/interrupt' or suffix.endswith('/stop')
     _policy(state, device, binding, request, require_model=suffix in ("/steer", "/tools", "/compact"), require_sdk=not control)
+    protected_data = (_protected_history(binding) and method != 'DELETE'
+                      and suffix.lstrip('/').split('/', 1)[0] in ('files', 'media', 'documents'))
+    if protected_data:
+        check_grant(binding, device, org_of(state, device))
     read_options = {}
     if method == 'GET' and suffix == '/files' and hasattr(state.nodes, 'file_read_owner'):
         owner = await state.nodes.file_read_owner(binding['node_id'], binding['local_id'])
@@ -1246,6 +1250,8 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
                                          content=raw, params=request.query_params,
                                          expected_boot=None if media_read and binding['status'] != 'closed' else binding["boot_id"],
                                          **read_options)
+    if protected_data and suffix != '/files' and response.status_code < 300:
+        await _report_access(state, binding, device, request, derived=True, project=False)
     if method == "GET" and suffix == "/context" and response.status_code == 200:
         if state.context_windows.observe(binding,response.json(),context_order):
             await state.publish_contexts()
@@ -1297,6 +1303,8 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
             if (current['sdk_id'] not in (binding['sdk_id'], sdk_id)
                     or observed_id is not None and (sdk_id != observed_id or current['sdk_id'] != observed_id)):
                 raise GateError(409, 'router_identity_mismatch', 'Привязка каталога изменилась во время чтения')
+        if protected_data:
+            await _report_access(state, binding, device, request, derived=True, project=False)
         validate(proof, binding['local_id'], sdk_id)
         if proof is not None:
             doc['inputRecovery'] = public(proof, binding)
@@ -1786,6 +1794,8 @@ async def agent_upload_files(sid: str, request: Request, device: Device = Depend
     async with state.operations.delivery_lock('idle-file:' + sid):
         binding = state.routing.get(sid, device, include_closed=True)
         _policy(state, device, binding, request, require_model=False)
+        if _protected_history(binding):
+            check_grant(binding, device, org_of(state, device))
         if request.query_params:
             row = state.store._one('SELECT idle_file_scope FROM router_operations WHERE id=? AND session_id=?',
                                    (state.operations.key(device, key), sid))
