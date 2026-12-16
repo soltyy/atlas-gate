@@ -4,7 +4,14 @@
 export type RouteKind = 'gateway' | 'router-agent'
 export type Protocol = 'openai' | 'anthropic' | 'atlas-agent'
 
+export interface ModelFallback {
+  enabled: boolean
+  defaultModel: string
+  replacements: Record<string, string>
+}
+
 export interface Route {
+  modelFallback?: ModelFallback | null
   id: string
   kind: RouteKind
   protocol: Protocol

@@ -416,6 +416,7 @@ async def settings(request: Request, device: Device = Depends(require_device)):
     org = org_of(state, device)
     if org.archived:
         raise GateError(403, 'org_archived', 'организация в архиве — настройки недоступны')
+    state.publish_models_if_changed()
     row = state.store.profile(device.org)
     if row is None:
         raise GateError(503, 'profile_invalid', 'профиль организации ещё не подписан')
@@ -427,6 +428,7 @@ async def settings(request: Request, device: Device = Depends(require_device)):
 async def profile(request: Request, device: Device = Depends(require_device)) -> Any:
     state = await ready_gate(request)
     org_of(state, device)
+    state.publish_models_if_changed()
     row = state.store.profile(device.org)
     if row is None:
         raise GateError(503, "profile_invalid", "профиль организации ещё не подписан")
