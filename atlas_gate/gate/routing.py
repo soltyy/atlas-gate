@@ -6,6 +6,7 @@ import time
 import uuid
 import hashlib
 from .create_trace import trace_binding
+from .child_reports import check_grant, history_grant
 from .errors import GateError
 from ..sdk_tools import SdkTools, supports, enabled, defaults, permitted
 from .reasoning import select_request, validate_node, confirm
@@ -37,14 +38,17 @@ class Routing:
             columns = {r[1] for r in store._db.execute("PRAGMA table_info(router_bindings)")}
             for name in ("request_key", "fingerprint", "response", "sdk_tools", "reasoning_snapshot",
                          "recovery_source", "creation_scope", "resume_sdk_id", "create_body_sha256", "idle_file_revoke",
-                         "model_replacement"):
+                         "model_replacement", "report_grant"):
                 if name not in columns:
                     store._db.execute(f"ALTER TABLE router_bindings ADD COLUMN {name} TEXT")
             for name, kind in (("rejection_status", "INTEGER"), ("rejection_body", "BLOB"),
-                               ("interactive_delegation", "INTEGER")):
+                               ("interactive_delegation", "INTEGER"), ("child_reports", "INTEGER")):
                 if name not in columns:
                     store._db.execute(f"ALTER TABLE router_bindings ADD COLUMN {name} {kind}")
             store._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS router_binding_request ON router_bindings(request_key)")
+            store._db.execute("""CREATE INDEX IF NOT EXISTS router_history_grant
+                ON router_bindings(org,device_id,node_id,COALESCE(sdk_id,resume_sdk_id))
+                WHERE report_grant IS NOT NULL OR (child_reports=1 AND creation_scope IS NOT NULL)""")
             store._db.execute("""CREATE INDEX IF NOT EXISTS router_idle_file_pending ON router_bindings(id)
                 WHERE json_extract(idle_file_revoke,'$.required')=1 AND json_extract(idle_file_revoke,'$.settled') IS NULL""")
 
@@ -104,7 +108,7 @@ class Routing:
                 created['modelReplacement'] = json.loads(saved['model_replacement'])
             if 'steering' in created:
                 from .steering import bound_capability
-                created = dict(created, steering=bound_capability(created['steering'], saved))
+                created = dict(created, steering=bound_capability(created['steering'], dict(saved, local_id=local_id)))
             if 'questionAnswers' in created:
                 from .question_answers import capability
                 created = dict(created, questionAnswers=capability(created['questionAnswers'], saved))
@@ -152,6 +156,20 @@ class Routing:
                 resume = dict(legacy, route=route, model=model)
         if resume is None:
             raise GateError(404, "not_found", "история SDK для возобновления не найдена")
+        # A previous public alias may predate a role that wrote reports to
+        # this same native history. Never derive lineage from an attempted
+        # resume alone, or from the same opaque ID on another node.
+        saved = self.store._all("""SELECT DISTINCT report_grant FROM router_bindings
+            WHERE org=? AND device_id=? AND node_id=? AND COALESCE(sdk_id,resume_sdk_id)=?
+            AND (report_grant IS NOT NULL OR (child_reports=1 AND creation_scope IS NOT NULL))
+            AND status IN ('ready','closing','closed')
+            AND (sdk_id IS NOT NULL OR json_type(response,'$.resumed')='true')
+            ORDER BY report_grant""", (device.org, device.device_id, resume['node_id'], resume['sdk_id']))
+        if saved:
+            if any(not row['report_grant'] for row in saved):
+                # Another alias's known grant cannot prove a missing scoped grant.
+                raise GateError(403, 'policy_denied', 'Нет подтверждения роли исходной сессии отчётов')
+            resume['report_grant'] = history_grant(resume.get('report_grant'), *(row['report_grant'] for row in saved))
         return resume
 
     def creation_body(self, payload, model, reasoning, sdk_tools, node_id, resume):
@@ -207,7 +225,8 @@ class Routing:
                     or not info or info.get('bootId') != boot_id or not info.get('ready') or info.get('draining')
                     or 'durable_commands' not in info.get('capabilities', ())):
                 raise self.creation_pending()
-            if old['interactive_delegation'] == 1 and not interactive_node(node_id, info):
+            if old['interactive_delegation'] == 1 and not interactive_node(
+                    node_id, info, reports=old['child_reports'] == 1):
                 raise self.creation_pending()
             reasoning = json.loads(old['reasoning_snapshot'] or 'null')
             tools = json.loads(old['sdk_tools'] or 'null')
@@ -231,8 +250,18 @@ class Routing:
                             or saved.get('bootId') != boot_id or saved.get('sdkSessionId') != resume['sdk_id']
                             or recovery.get('busy') is not False or recovery.get('pendingTurnId') is not None):
                         raise self.creation_pending()
+                    if resume != self.resolve_resume(device, route, model, payload['resumeSessionId']):
+                        raise self.creation_pending()
             elif source:
                 raise self.creation_pending()
+            # Reconciliation can outlive a policy change. Check BOTH the
+            # reserved owner and the exact source after the final network read,
+            # even for a legacy successor that never opted into child reports.
+            if selection:
+                for owner in (old, resume):
+                    if owner and (owner.get('report_grant') or owner.get('child_reports')):
+                        from .api import org_of
+                        check_grant(owner, device, org_of(selection.state, device))
             body = self.creation_body(payload, model, reasoning, tools, node_id, resume)
             digest = hashlib.sha256(body).hexdigest()
             if old['create_body_sha256']:
@@ -282,6 +311,10 @@ class Routing:
         fingerprint = hashlib.sha256(json.dumps({"route": route, "model": model, "payload": payload}, sort_keys=True).encode()).hexdigest()
         if old:
             return await self.retry_creation(old, device, route, model, payload, fingerprint, sdk_policy, selection)
+        reports = payload.get('childReports') is True
+        if reports and (payload.get('interactiveDelegation') is not True or not payload.get('agents')):
+            raise GateError(422, 'child_reports_unavailable', 'Отчёты требуют интерактивного делегирования и исполнителей',
+                            outcome='not_sent', phase='session_create')
         scope = json.dumps(payload['sessionScope'], sort_keys=True) if payload.get('sessionScope') else None
         # Network preflight is outside the atomic reservation. Ordinary CREATE
         # must not scan every old chat on this device: the background reconciler
@@ -358,7 +391,7 @@ class Routing:
                 if model not in {m.get("value") for m in info["models"]}:
                     excluded.append('model_unavailable')
                     continue
-                if payload.get('interactiveDelegation') is True and not interactive_node(node_id, info):
+                if payload.get('interactiveDelegation') is True and not interactive_node(node_id, info, reports=reports):
                     interactive_missing = True
                     continue
                 model_compatible = True
@@ -397,6 +430,9 @@ class Routing:
                 if reasoning_failure is not None and not reasoning_compatible:
                     raise GateError(422, reasoning_failure.code, str(reasoning_failure))
                 if interactive_missing and not model_compatible:
+                    if reports:
+                        raise GateError(422, 'child_reports_unavailable', 'Router не подтвердил отчёты исполнителей',
+                                        outcome='not_sent', phase='session_create')
                     raise GateError(422, 'interactive_delegation_unsupported',
                                     'Router не подтвердил интерактивное делегирование',
                                     outcome='not_sent', phase='session_create')
@@ -425,10 +461,14 @@ class Routing:
             boot_id = self.nodes.snapshots[node_id]["bootId"]
             recovery_source = json.dumps({'previousSessionId': resume.get('id'),
                 'allowHistoryFallback': bool(payload.get('allowHistoryFallback'))}) if resume else None
-            self.store._exec("INSERT INTO router_bindings(id,device_id,org,route,node_id,boot_id,model,roles,status,created,sdk_alias,request_key,fingerprint,sdk_tools,reasoning_snapshot,recovery_source,creation_scope,resume_sdk_id,create_body_sha256,interactive_delegation,model_replacement) VALUES (?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?,?,?,?,?,?,?)",
+            inherited = resume.get('report_grant') if resume else None
+            grant = selection.report_grant() if selection and (reports or inherited) else None
+            self.store._exec("INSERT INTO router_bindings(id,device_id,org,route,node_id,boot_id,model,roles,status,created,sdk_alias,request_key,fingerprint,sdk_tools,reasoning_snapshot,recovery_source,creation_scope,resume_sdk_id,create_body_sha256,interactive_delegation,child_reports,model_replacement,report_grant) VALUES (?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sid, device.device_id, device.org, route, node_id, boot_id, model, json.dumps(payload.get("agents", [])), time.time(), alias, key, fingerprint, json.dumps(tools), json.dumps(reasoning_snapshot), recovery_source, scope, resume_sdk_id, hashlib.sha256(body).hexdigest(),
                  1 if payload.get('interactiveDelegation') is True else None,
-                 json.dumps(plan.public, sort_keys=True) if plan else None))
+                 1 if reports else None,
+                 json.dumps(plan.public, sort_keys=True) if plan else None,
+                 history_grant(grant, inherited)))
             self.active_creations.add(sid)
         try:
             return await self.dispatch_creation(sid, node_id, boot_id, key, body, reasoning_snapshot, recovery_source)
@@ -465,7 +505,8 @@ class Routing:
                 raise ValueError("invalid session id")
             self.recovery_ack({'recovery_source': recovery_source}, created)
             await confirm_creation(self.nodes, created, {'node_id': node_id, 'boot_id': boot_id,
-                'local_id': local_id, 'interactive_delegation': sent.get('interactiveDelegation') is True})
+                'local_id': local_id, 'interactive_delegation': sent.get('interactiveDelegation') is True,
+                'child_reports': sent.get('childReports') is True})
         except (ValueError, KeyError, TypeError):
             self.store._exec("UPDATE router_bindings SET status='unknown' WHERE id=? AND status IN ('creating','unknown')", (sid,))
             raise GateError(502, "command_outcome_unknown", "Router вернул неверный ответ создания")
@@ -576,7 +617,8 @@ class Routing:
                 if saved.get("sdkSessionId"):
                     from .input_recovery import validate
                     validate(saved.get('inputRecovery'), binding['local_id'], saved['sdkSessionId'])
-                    self.store._exec("UPDATE router_bindings SET sdk_id=? WHERE id=?", (saved["sdkSessionId"], binding["id"]))
+                    if saved.get("bootId") == binding["boot_id"]:
+                        self.confirm_native(binding, saved["sdkSessionId"])
                 if binding["status"] == "closing" or binding["revoked_at"] is not None:
                     current = self.store._one("SELECT idle_file_revoke FROM router_bindings WHERE id=?", (binding["id"],))
                     if current and json.loads(current["idle_file_revoke"] or "{}").get("required"):
@@ -588,12 +630,32 @@ class Routing:
             except GateError:
                 continue
 
+    def confirm_native(self, binding, native):
+        """A session event may confirm a first ID, never replace a newer owner."""
+        if (not isinstance(native, str) or not native.strip()
+                or binding['sdk_id'] not in (None, native)
+                or binding['resume_sdk_id'] and binding['resume_sdk_id'] != native
+                and json.loads(binding['response'] or '{}').get('resumed') is True):
+            raise GateError(409, 'router_identity_mismatch', 'История SDK не подтверждена')
+        if binding['sdk_id'] is not None:
+            return  # Historical replay is read-only. Final access checks use the original ID.
+        changed = self.store._exec("""UPDATE router_bindings SET sdk_id=?
+            WHERE id=? AND node_id=? AND local_id=? AND device_id=? AND org=? AND status=?
+            AND boot_id=? AND sdk_alias=? AND resume_sdk_id IS ? AND route=? AND model=?
+            AND (sdk_id IS NULL OR sdk_id=?)""",
+            (native, binding['id'], binding['node_id'], binding['local_id'], binding['device_id'],
+             binding['org'], binding['status'], binding['boot_id'], binding['sdk_alias'],
+             binding['resume_sdk_id'], binding['route'], binding['model'], native))
+        if not changed:
+            raise GateError(409, 'router_identity_mismatch', 'Привязка SDK изменилась во время чтения')
+        binding['sdk_id'] = native
+
     def translate(self, binding, data):
         from .transport_recovery import decorate
         data = decorate(data)
         # SDK IDs из session event — отдельное непрозрачное пространство Gate.
         if data.get("type") == "session" and data.get("sessionId"):
-            self.store._exec("UPDATE router_bindings SET sdk_id=? WHERE id=?", (str(data["sessionId"]), binding["id"]))
+            self.confirm_native(binding, data["sessionId"])
             data = dict(data, sessionId=binding["sdk_alias"])
         return data
 
