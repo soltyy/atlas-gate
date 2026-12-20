@@ -740,7 +740,13 @@ async def _bound_attachments(state, binding):
         except (ValueError, AttributeError):
             caps = None
         if caps is not None:
+            # Even a new Router must not upgrade a legacy CREATE on restore.
+            accepted = json.loads(binding.get('response') or '{}')
+            if accepted.get('toolResultImages') is not True:
+                caps['toolResultImages'] = False
             return caps
+    if response.status_code in (408, 429) or response.status_code >= 500:
+        raise GateError(503, 'attachment_capabilities_unavailable', 'Не удалось подтвердить возможности сессии')
     # Older Router has no negotiated endpoint. Keep its other known flags, never
     # promote node-wide support into a per-session tool-result acknowledgement.
     caps = node_attachments(state.nodes.snapshots.get(binding['node_id']))
@@ -1055,7 +1061,24 @@ async def _public_operation(state, binding, op, response, *, lookup=False):
     return _operation_response(response, op)
 
 
-async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_result_turn=None, file_upload=False):
+async def _check_image_owner(state, binding, device, request):
+    """Recheck local authority after capability or command I/O, before sending pixels."""
+    current_device = await require_device(request)
+    if (device.org, device.device_id, device.user_id) != (
+            current_device.org, current_device.device_id, current_device.user_id):
+        raise GateError(403, 'policy_denied', 'Владелец результата изменился')
+    current = state.routing.get(binding['id'], current_device)
+    if (any(current.get(k) != binding.get(k) for k in (
+            'org', 'device_id', 'node_id', 'boot_id', 'local_id', 'route', 'model',
+            'sdk_alias', 'resume_sdk_id', 'roles', 'report_grant', 'creation_scope'))
+            or binding.get('sdk_id') is not None and current.get('sdk_id') != binding['sdk_id']
+            or current['status'] != 'ready'):
+        raise GateError(409, 'router_identity_mismatch', 'Привязка результата изменилась')
+    _policy(state, current_device, current, request)
+
+
+async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_result_turn=None, file_upload=False,
+                             image_owner=None):
     """Сверка ACK и повтор только с доказательством прежнего boot + durable dedup (#50/#60)."""
     import httpx
 
@@ -1146,6 +1169,8 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
             # A preflight failure on a retry of an already ambiguous dispatch says
             # nothing about the first attempt. Only an unbroken local refusal can be renewed.
             record_file_refusal = file_upload and (fresh or file_preflight)
+            if image_owner is not None:
+                await _check_image_owner(state, binding, *image_owner)
             response = await state.nodes.request(
                 binding["node_id"], op['method'], op["path"], content=raw, params=params,
                 expected_boot=op["boot_id"] or binding["boot_id"], request_id=op["id"], **extra)
@@ -1213,7 +1238,9 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
     binding = state.routing.get(sid, device, include_closed=media_read)
     # Revocation blocks further work, not observing/stopping/deleting owned work.
     control = method in ('GET', 'DELETE') or suffix == '/interrupt' or suffix.endswith('/stop')
-    _policy(state, device, binding, request, require_model=suffix in ("/steer", "/tools", "/compact"), require_sdk=not control)
+    has_images = bool(tool_result and tool_result.attachments)
+    _policy(state, device, binding, request, require_model=has_images or suffix in ("/steer", "/tools", "/compact"),
+            require_sdk=not control)
     protected_data = (_protected_history(binding) and method != 'DELETE'
                       and suffix.lstrip('/').split('/', 1)[0] in ('files', 'media', 'documents'))
     if protected_data:
@@ -1229,8 +1256,9 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
             read_options['file_read'] = owner
     if not media_read or binding['status'] == 'closed':
         binding = await state.routing.recover_boot(binding, **read_options)
-    if tool_result is not None and tool_result.attachments:
+    if has_images:
         validate_tool_result(tool_result, await _bound_attachments(state, binding))
+        await _check_image_owner(state, binding, device, request)
     raw = await request.body()
     request_id = request.headers.get("idempotency-key")
     if not request_id and suffix == "/tool_result":
@@ -1243,6 +1271,7 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
     if method != "GET":
         op, fresh = state.operations.begin(device, binding, method, _path(binding, suffix), json.loads(raw) if raw else {}, request_id, nodes=state.nodes)
         response = await _deliver_operation(state, binding, op, fresh, raw, request.query_params,
+                                            image_owner=(device, request) if has_images else None,
                                             file_upload=method == 'POST' and suffix == '/files' and bool(request_id))
         return await _public_operation(state, binding, op, response)
     context_order = time.time_ns()
@@ -1321,13 +1350,16 @@ async def agent_tool_result(sid: str, body: ToolResultRequest, request: Request,
     if turn_id is not None:
         state = gate(request)
         binding = state.routing.get(sid, device)
-        _policy(state, device, binding, request, require_model=False)
+        _policy(state, device, binding, request, require_model=bool(body.attachments))
         key = f"tool-result:{sid}:{body.callId}"
         if request.headers.get("idempotency-key") != key or request.query_params:
             raise GateError(409, "tool_result_recovery_mismatch", "Требуется исходный ключ результата")
         raw = await request.body()
         digest = body_sha256(json.loads(raw))
         op = _original_tool_operation(state, device, binding, turn_id, body.callId, digest)
+        if body.attachments:
+            validate_tool_result(body, await _bound_attachments(state, binding))
+            await _check_image_owner(state, binding, device, request)
         if op is None:
             candidate = _unregistered_tool_operation(state, device, binding, turn_id, body.callId)
             _check_tool_admission(state, device, binding, candidate, body.callId, digest,
@@ -1350,7 +1382,8 @@ async def agent_tool_result(sid: str, body: ToolResultRequest, request: Request,
         if proof is None:
             raise _tool_result_pending(op)
         return _operation_response(await _deliver_operation(
-            state, binding, op, False, raw, None, tool_result_turn=turn_id), op)
+            state, binding, op, False, raw, None, tool_result_turn=turn_id,
+            image_owner=(device, request) if body.attachments else None), op)
     return await _delegate(request, device, sid, "POST", "/tool_result", tool_result=body)
 
 
@@ -1600,7 +1633,10 @@ async def agent_attachments(sid: str, request: Request, device: Device = Depends
     binding = state.routing.get(sid, device)
     _policy(state, device, binding, request)
     binding = await state.routing.recover_boot(binding)
-    return {'attachments': await _bound_attachments(state, binding)}
+    caps = await _bound_attachments(state, binding)
+    if caps and caps.get('toolResultImages') is True:
+        await _check_image_owner(state, binding, device, request)
+    return {'attachments': caps}
 
 
 @router.post('/harness/agent/sessions/{sid}/documents')
