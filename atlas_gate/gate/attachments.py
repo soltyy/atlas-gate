@@ -34,7 +34,16 @@ def route_attachments(state, org, route, model):
     known = False if any(v is False for v in authorization) else True if all(v is True for v in authorization) else None
     uploads = [v.get('documentUpload') for v in values]
     upload = False if any(v is False for v in uploads) else True if all(v is True for v in uploads) else None
-    tool_images = [v.get('toolResultImages') for v in values]
+    tool_images = []
+    for node, value in zip(candidates, values):
+        advertised = state.nodes.snapshots[node.node_id]['attachments']
+        if 'toolResultImageModels' in advertised:
+            # A mixed node only promises the explicitly qualified subset.
+            models = advertised['toolResultImageModels']
+            tool_images.append(isinstance(models, list) and all(isinstance(m, str) for m in models)
+                               and value.get('image') is True and model in models)
+        else:
+            tool_images.append(value.get('toolResultImages'))
     tool_images = False if any(v is False for v in tool_images) else True if all(v is True for v in tool_images) else None
     return dict(schemaVersion=1, source='router-reported', documentAuthorization=known, documentUpload=upload, toolResultImages=tool_images,
                 **{k: all(v[k] for v in values) for k in FLAGS},
