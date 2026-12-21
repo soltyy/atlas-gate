@@ -1,7 +1,8 @@
 """Настройки службы: переменные окружения `ATLAS_*` и файл `.env` в рабочем каталоге."""
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+from typing import Annotated
+from pydantic import Field, StrictInt, field_validator
 
 
 class Settings(BaseSettings):
@@ -14,6 +15,20 @@ class Settings(BaseSettings):
 
     ATLAS_HOST: str = "127.0.0.1"
     ATLAS_PORT: int = 8766
+    # Operator policy indexed by the final route and exact model selector.
+    ATLAS_GATE_CLAUDE_COMPACT_WINDOWS: dict[str, dict[str, Annotated[StrictInt, Field(ge=0, le=1_000_000)]]] = Field(default_factory=dict)
+
+    @field_validator("ATLAS_GATE_CLAUDE_COMPACT_WINDOWS")
+    @classmethod
+    def validate_windows(cls, policies):
+        for route, models in policies.items():
+            if not route or route != route.strip():
+                raise ValueError("An exact route is required")
+            for model, size in models.items():
+                if not model or model != model.strip() or 0 < size < 100_000:
+                    raise ValueError("An exact model and 0 or 100000..1000000 are required")
+        return policies
+
     # Пусто — проверки заголовка X-Atlas-Token нет. Непусто — заголовок обязателен на /health и /v1/*
     # при обращении СНАРУЖИ. Токен — для харнеса и внешнего доступа, не для локальной админки.
     ATLAS_TOKEN: str = ""

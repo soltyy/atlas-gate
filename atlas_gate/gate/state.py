@@ -62,7 +62,7 @@ class GateState:
         self.channel = Channel(self.store)
         self.nodes = Nodes(s.ATLAS_GATE_NODES_FILE, self.store, self.channel,
                            upload_bytes_per_second=s.ATLAS_GATE_UPLOAD_BYTES_PER_SECOND)
-        self.routing = Routing(self.store, self.nodes)
+        self.routing = Routing(self.store, self.nodes, s.ATLAS_GATE_CLAUDE_COMPACT_WINDOWS)
         from .model_fallback import ModelCatalog
         self.model_catalog = ModelCatalog(self.store)
         self._catalog_stamp = None

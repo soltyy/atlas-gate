@@ -1282,8 +1282,10 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
     if protected_data and suffix != '/files' and response.status_code < 300:
         await _report_access(state, binding, device, request, derived=True, project=False)
     if method == "GET" and suffix == "/context" and response.status_code == 200:
-        if state.context_windows.observe(binding,response.json(),context_order):
+        context = response.json()
+        if state.context_windows.observe(binding, context, context_order, enrich=True):
             await state.publish_contexts()
+            return JSONResponse(context)
     if method == 'GET' and suffix in ('/files', '/sdk-tools') and response.status_code == 200:
         from .input_recovery import validate, public
         doc = response.json()

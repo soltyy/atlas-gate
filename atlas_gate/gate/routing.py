@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS legacy_router_history(sdk_id TEXT PRIMARY KEY,node_id
 
 
 class Routing:
-    def __init__(self, store, nodes):
+    def __init__(self, store, nodes, compact_windows=None):
+        self.compact_windows = compact_windows or {}
         self.store, self.nodes = store, nodes
         self.lock = asyncio.Lock()
         self.active_creations = set()
@@ -42,7 +43,8 @@ class Routing:
                 if name not in columns:
                     store._db.execute(f"ALTER TABLE router_bindings ADD COLUMN {name} TEXT")
             for name, kind in (("rejection_status", "INTEGER"), ("rejection_body", "BLOB"),
-                               ("interactive_delegation", "INTEGER"), ("child_reports", "INTEGER")):
+                               ("interactive_delegation", "INTEGER"), ("child_reports", "INTEGER"),
+                               ("compact_window", "INTEGER")):
                 if name not in columns:
                     store._db.execute(f"ALTER TABLE router_bindings ADD COLUMN {name} {kind}")
             store._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS router_binding_request ON router_bindings(request_key)")
@@ -172,9 +174,13 @@ class Routing:
             resume['report_grant'] = history_grant(resume.get('report_grant'), *(row['report_grant'] for row in saved))
         return resume
 
-    def creation_body(self, payload, model, reasoning, sdk_tools, node_id, resume):
+    def creation_body(self, payload, model, reasoning, sdk_tools, node_id, resume, compact_window=None):
         body = {k: v for k, v in payload.items() if k not in ('sessionScope', 'routeId', 'modelReplacementRevision')}
         body.update(model=model, sdkTools=sdk_tools)
+        # This is an operator setting. A client cannot supply a value.
+        body.pop("autoCompactWindow", None)
+        if compact_window is not None:
+            body["autoCompactWindow"] = compact_window
         if reasoning['selected'] is not None:
             body['reasoning'] = reasoning['selected']
         if body.get('adaptiveFiles') and not self.adaptive_transport(node_id):
@@ -225,6 +231,9 @@ class Routing:
                     or not info or info.get('bootId') != boot_id or not info.get('ready') or info.get('draining')
                     or 'durable_commands' not in info.get('capabilities', ())):
                 raise self.creation_pending()
+            if old.get('compact_window') is not None and (info.get('backend') != 'claude'
+                    or info.get('claudeAutoCompactWindowV1') is not True):
+                raise self.creation_pending()
             if old['interactive_delegation'] == 1 and not interactive_node(
                     node_id, info, reports=old['child_reports'] == 1):
                 raise self.creation_pending()
@@ -262,7 +271,7 @@ class Routing:
                     if owner and (owner.get('report_grant') or owner.get('child_reports')):
                         from .api import org_of
                         check_grant(owner, device, org_of(selection.state, device))
-            body = self.creation_body(payload, model, reasoning, tools, node_id, resume)
+            body = self.creation_body(payload, model, reasoning, tools, node_id, resume, old.get("compact_window"))
             digest = hashlib.sha256(body).hexdigest()
             if old['create_body_sha256']:
                 if old['create_body_sha256'] != digest:
@@ -366,6 +375,7 @@ class Routing:
                 raise GateError(409, "agent_sessions_limit", "достигнут предел сессий устройства")
             if resume and (resume["route"] != route or resume["model"] != model):
                 raise GateError(403, "policy_denied", "resume требует прежнего маршрута и модели")
+            compact_window = self.compact_windows.get(route, {}).get(model)
             candidates = []
             excluded = []
             model_compatible = False
@@ -393,6 +403,10 @@ class Routing:
                     continue
                 if payload.get('interactiveDelegation') is True and not interactive_node(node_id, info, reports=reports):
                     interactive_missing = True
+                    continue
+                if compact_window is not None and (info.get('backend') != 'claude'
+                                                    or info.get('claudeAutoCompactWindowV1') is not True):
+                    excluded.append('compact_window_unsupported')
                     continue
                 model_compatible = True
                 try:
@@ -427,6 +441,9 @@ class Routing:
                 candidates.append((int(remaining > 0), (loads.get(node_id, 0) + reserved) / (turn_limit or 1),
                                    pressure, sessions / (info["capacity"] or 1), node_id))
             if not candidates:
+                if not model_compatible and 'compact_window_unsupported' in excluded:
+                    raise GateError(503, "compact_window_unsupported", "Router does not support Claude window policy",
+                                    outcome='not_sent', phase='session_create')
                 if reasoning_failure is not None and not reasoning_compatible:
                     raise GateError(422, reasoning_failure.code, str(reasoning_failure))
                 if interactive_missing and not model_compatible:
@@ -456,19 +473,19 @@ class Routing:
             tools = payload.get('sdkTools')
             if tools is None:
                 tools = defaults(self.nodes.snapshots[node_id].get('sdkTools'), sdk_policy).model_dump()
-            body = self.creation_body(payload, model, reasoning_snapshot, tools, node_id, resume)
+            body = self.creation_body(payload, model, reasoning_snapshot, tools, node_id, resume, compact_window)
             sid, alias = str(uuid.uuid4()), str(uuid.uuid4())
             boot_id = self.nodes.snapshots[node_id]["bootId"]
             recovery_source = json.dumps({'previousSessionId': resume.get('id'),
                 'allowHistoryFallback': bool(payload.get('allowHistoryFallback'))}) if resume else None
             inherited = resume.get('report_grant') if resume else None
             grant = selection.report_grant() if selection and (reports or inherited) else None
-            self.store._exec("INSERT INTO router_bindings(id,device_id,org,route,node_id,boot_id,model,roles,status,created,sdk_alias,request_key,fingerprint,sdk_tools,reasoning_snapshot,recovery_source,creation_scope,resume_sdk_id,create_body_sha256,interactive_delegation,child_reports,model_replacement,report_grant) VALUES (?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            self.store._exec("INSERT INTO router_bindings(id,device_id,org,route,node_id,boot_id,model,roles,status,created,sdk_alias,request_key,fingerprint,sdk_tools,reasoning_snapshot,recovery_source,creation_scope,resume_sdk_id,create_body_sha256,interactive_delegation,child_reports,model_replacement,report_grant,compact_window) VALUES (?,?,?,?,?,?,?,?,'creating',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (sid, device.device_id, device.org, route, node_id, boot_id, model, json.dumps(payload.get("agents", [])), time.time(), alias, key, fingerprint, json.dumps(tools), json.dumps(reasoning_snapshot), recovery_source, scope, resume_sdk_id, hashlib.sha256(body).hexdigest(),
                  1 if payload.get('interactiveDelegation') is True else None,
                  1 if reports else None,
                  json.dumps(plan.public, sort_keys=True) if plan else None,
-                 history_grant(grant, inherited)))
+                 history_grant(grant, inherited), compact_window))
             self.active_creations.add(sid)
         try:
             return await self.dispatch_creation(sid, node_id, boot_id, key, body, reasoning_snapshot, recovery_source)
