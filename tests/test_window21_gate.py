@@ -38,6 +38,13 @@ async def test_window_pinned_across_unknown_restart(tmp_path, window):
     store = Store(path)
     try:
         router = Routing(store, nodes, {'sub': {'claude': 800000}})
+        if window is not None:
+            nodes.snapshots['a'].pop('claudeAutoCompactWindowV1')
+            with pytest.raises(GateError) as pending:
+                await router.create(*args)
+            assert pending.value.code == 'command_outcome_unknown'
+            assert len(nodes.dispatched) == 1
+            nodes.snapshots['a']['claudeAutoCompactWindowV1'] = True
         reply = await router.create(*args)
         assert reply[0] == 200 and nodes.dispatched[0] == nodes.dispatched[-1]
         assert reply == await router.create(*args)

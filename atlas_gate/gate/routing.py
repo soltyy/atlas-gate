@@ -231,6 +231,9 @@ class Routing:
                     or not info or info.get('bootId') != boot_id or not info.get('ready') or info.get('draining')
                     or 'durable_commands' not in info.get('capabilities', ())):
                 raise self.creation_pending()
+            if old.get('compact_window') is not None and (info.get('backend') != 'claude'
+                    or info.get('claudeAutoCompactWindowV1') is not True):
+                raise self.creation_pending()
             if old['interactive_delegation'] == 1 and not interactive_node(
                     node_id, info, reports=old['child_reports'] == 1):
                 raise self.creation_pending()
