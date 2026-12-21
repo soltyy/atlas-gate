@@ -9,7 +9,12 @@ Gate#44, Router#61. context_window для router-agent означает **эфф
 
 Gate читает только аутентифицированный серверный контракт Router:
 1. /v1/node.models[].contextWindow {source:sdk,revision:integer,effectiveTokens,fullTokens}.
-2. Для старого Router — GET /v1/sessions/{local_id}/context, maxTokens, либо result.context.
+2. При отсутствии актуального каталога — GET /v1/sessions/{local_id}/context
+   или result.context. Поле maxTokens означает рабочее окно, а необязательное
+   fullTokens — полную ёмкость текущей модели. Например, у Opus рабочее окно
+   автосжатия может составлять 400 000 при ёмкости модели 1 000 000 токенов.
+   autoCompactThreshold передаётся только в наблюдении сессии, если SDK подтвердил
+   отдельный порог. Эти величины не вычисляются одна из другой.
 Проверяется node/boot, модель или её resolved alias. Наблюдения маршрутизируются
 по org/route/model и eligible node, никогда не по одному глобальному имени.
 
@@ -59,3 +64,16 @@ context_source=router-catalog/session-sdk/unknown, limits_source=router-sdk/unkn
 
 Админка показывает SDKокно read-only из опубликованного контракта, включая
 карточки существующих агентов. Изменение черновика не перекрывает SDKчисло.
+
+## Привязка полной ёмкости к версии модели
+
+Для session-sdk Gate сохраняет подтверждённое имя модели рядом с показанием
+в router_window_models. Запись соответствует узлу, модели, bootId и порядку
+запроса. Окно предыдущего разрешения alias не распространяется на новую
+модель. При штатном GET /context без fullTokens Gate может вернуть сохранённую
+полную ёмкость только для той же версии модели, если показание свежее и ёмкость
+не меньше текущего рабочего окна. Тело уже записанного события не изменяется.
+
+И подписанный /harness/settings, и /harness/discovery, и админка публикуют
+context_window и context_full_window раздельно. /harness/llm/v1/models остаётся
+списком gateway-моделей по протоколу OpenAI, без добавления SDK-маршрутов.

@@ -132,3 +132,113 @@ async def test_http_context_updates_same_signed_profile_discovery_admin_and_chat
     assert next(x for x in doc['profile']['models'] if x['model']=='stub-fast')['context_window']==475000
     assert (await client.get(f'/harness/agent/sessions/{sid}/context')).json()['maxTokens']==475000
     assert state.store._one('SELECT COUNT(*) n FROM router_bindings')['n']==1
+
+
+def test_agent_full_window_is_independent_and_scoped_to_native_identity(tmp_path):
+    path = tmp_path / 'window-model.db'
+    s = state_for(path)
+    m = s.nodes.snapshots['node']['models'][0]
+    m.update(value='opus', resolved='claude-opus-5-5')
+    owner = binding(model='opus')
+    sample = dict(model='claude-opus-5-5', maxTokens=400000, fullTokens=1000000)
+    assert s.context_windows.observe(owner, sample, 1, 1)
+    assert projection(s, 'opus')['context_window'] == 400000
+    assert projection(s, 'opus')['context_full_window'] == 1000000
+    s.store.close()
+    s = state_for(path)
+    m = s.nodes.snapshots['node']['models'][0]
+    m.update(value='opus', resolved='claude-opus-5-5')
+    assert projection(s, 'opus')['context_full_window'] == 1000000
+    assert s.context_windows.observe(owner, dict(sample, fullTokens=None), 2, 1)
+    assert projection(s, 'opus')['context_full_window'] == 1000000
+    assert not s.context_windows.observe(owner, dict(sample, fullTokens=600000), 1, 1)
+    assert not s.context_windows.observe(owner, dict(sample, model='sonnet'), 3, 1)
+    assert projection(s, 'opus')['context_full_window'] == 1000000
+    m['resolved'] = 'another-opus'
+    assert projection(s, 'opus')['context_window'] is None
+    assert projection(s, 'opus')['context_full_window'] is None
+    assert not s.context_windows.observe(owner, sample, 4, 1)
+    assert s.context_windows.observe(owner, dict(model='another-opus', maxTokens=200000), 5, 1)
+    assert projection(s, 'opus')['context_window'] == 200000
+    assert projection(s, 'opus')['context_full_window'] is None
+    assert s.context_windows.observe(owner, dict(model='another-opus', maxTokens=200000, fullTokens=800000), 6, 1)
+    s.nodes.snapshots['node']['bootId'] = 'new-boot'
+    assert not s.context_windows.observe(owner, dict(sample, model='another-opus'), 7, 1)
+    assert s.context_windows.observe(dict(owner, boot_id='new-boot'), dict(model='another-opus', maxTokens=200000), 8, 1)
+    assert projection(s, 'opus')['context_full_window'] is None
+    s.store.close()
+
+
+def test_session_window_never_guesses_or_copies_inconsistent_capacity(tmp_path):
+    s = state_for(tmp_path / 'invalid.db')
+    for idx, full in enumerate((True, 1.0, -1, 100000, "1000000", 1 << 64)):
+        assert s.context_windows.observe(binding(), dict(model='gpt-6.1-sol', maxTokens=400000, fullTokens=full), idx, 1)
+        assert projection(s)['context_full_window'] is None
+    assert not s.context_windows.observe(binding(), dict(maxTokens=400000, fullTokens=1000000), 9, 1)
+    assert s.context_windows.observe(binding(), dict(model='gpt-6.1-sol', maxTokens=400000, fullTokens=500000), 10, 1)
+    assert observe(s, 600000, 11)
+    assert projection(s)['context_full_window'] is None
+    s.store.close()
+
+
+@pytest.mark.asyncio
+async def test_http_context_window_proof_get_and_signed_settings(network, monkeypatch):
+    client, app, routers, *rest = network
+    state = app.state.gate
+    sid = await create(client)
+    path = f'/harness/agent/sessions/{sid}'
+    b = state.store._one('SELECT * FROM router_bindings WHERE id=?', (sid,))
+    for node in state.nodes.config.values():
+        if node.node_id != b['node_id']:
+            node.enabled = False
+    instance = routers[0 if b['node_id'] == 'a' else 1].state.registry.get(b['local_id'])
+    window = dict(model='stub-fast', totalTokens=100000, maxTokens=400000,
+                  percentage=25, fullTokens=1000000, autoCompactThreshold=367000)
+
+    async def actual():
+        return dict(window)
+
+    monkeypatch.setattr(instance.session, 'context_usage', actual)
+    response = await client.post(path+'/prompt?mode=async', json={'id':'two-windows','text':'hello'})
+    assert response.status_code == 202
+    page = await events(client, sid, 'two-windows', True)
+    assert [e['context'] for e in page if e['type']=='result'] == [window]
+    doc = (await client.get('/harness/settings')).json()
+    assert verify_profile(doc['profile_jws'], doc['profile_signing_key']) == doc['profile']
+    public = (await client.get('/harness/discovery')).json()
+    admin = (await client.get('/harness/admin/orgs/test-org', headers={'X-Atlas-Token':'admin'})).json()
+    def model(profile):
+        return next(x for x in profile['models'] if x['model']=='stub-fast' and x['route_id']=='claude-sub')
+    public_model = next(x for x in public['models'] if x['model']=='stub-fast' and x['kind']=='router-agent')
+    assert 'route_id' not in public_model
+    for m in (model(doc['profile']), public_model, admin['model_contracts']['claude-sub']['stub-fast']):
+        assert m['context_window'] == 400000 and m['context_full_window'] == 1000000
+        assert m['context_semantics'] == 'effective' and m['context_source'] == 'session-sdk'
+    assert (await client.get(path+'/context')).json() == window
+    # Some clients serve the previous shape of /context without a full capacity.
+    window.pop('fullTokens')
+    await state.context_windows.poll()
+    current = (await client.get(path+'/context')).json()
+    assert current == dict(window, fullTokens=1000000)
+    assert model((await client.get('/harness/settings')).json()['profile'])['context_full_window'] == 1000000
+    gateways = (await client.get('/harness/llm/v1/models')).json()['data']
+    assert all(entry['owned_by'] != 'claude-sub' for entry in gateways)
+    assert state.store._one('SELECT COUNT(*) n FROM router_bindings')['n']==1
+
+
+def test_gate_context_upgrade_and_rollback_preserve_legacy_row_contract(tmp_path):
+    s = state_for(tmp_path / 'old.db')
+    # 0.4.66 used positional writes, its rollback must remain safe after an upgrade.
+    sql = 'INSERT OR REPLACE INTO router_context_windows VALUES (?,?,?,?,?,?,?,?,?,?,?)'
+    old = ('node', 'gpt-6.1-sol', 'boot', 475000, None, 'session-sdk', 1, 1)
+    s.store._exec(sql, (*old, 1, None, time.time()))
+    assert projection(s)['context_window'] == 475000
+    assert projection(s)['context_full_window'] is None
+    context = dict(model='gpt-6.1-sol', maxTokens=475000, fullTokens=500000)
+    assert s.context_windows.observe(binding(), context, 2, 1)
+    assert projection(s)['context_full_window'] == 500000
+    s.store._exec(sql, (*old, 3, None, time.time()))
+    assert projection(s)['context_full_window'] is None
+    assert observe(s, 475000, order=4)
+    assert projection(s)['context_full_window'] is None
+    s.store.close()

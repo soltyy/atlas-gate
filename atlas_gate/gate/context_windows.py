@@ -8,8 +8,24 @@ REFRESH_SECONDS = 30
 FRESH_SECONDS = 300
 
 
+# Older releases insert positional rows into router_context_windows. Keep the
+# resolution in a side table so a rollback can still write that database.
+WINDOW = """SELECT w.*, r.resolved FROM router_context_windows w
+    LEFT JOIN router_window_models r ON w.node_id=r.node_id AND w.model=r.model
+        AND w.boot_id=r.boot_id AND w.request_order=r.request_order
+    WHERE w.node_id=? AND w.model=?"""
+
+
+def resolved_model(info, model):
+    for entry in info.get('models', []):
+        if entry.get('value') == model:
+            resolved = entry.get('resolved')
+            return resolved if isinstance(resolved, str) and resolved else model
+    return None
+
+
 def positive(value):
-    return value if type(value) is int and value > 0 else None
+    return value if type(value) is int and 0 < value < 2**63 else None
 
 
 class ContextWindows:
@@ -21,14 +37,19 @@ class ContextWindows:
             binding_created REAL NOT NULL, turn_created REAL NOT NULL, request_order INTEGER NOT NULL,
             revision INTEGER, observed REAL NOT NULL, PRIMARY KEY(node_id,model))""")
 
-    def save(self, node_id, model, boot, effective, full, source, epoch, order, revision=None):
+        state.store._exec("""CREATE TABLE IF NOT EXISTS router_window_models (
+            node_id TEXT NOT NULL, model TEXT NOT NULL, boot_id TEXT NOT NULL,
+            request_order INTEGER NOT NULL, resolved TEXT NOT NULL, PRIMARY KEY(node_id,model))""")
+
+    def save(self, node_id, model, boot, effective, full, source, epoch, order, revision=None,
+             *, resolved=None, may_reuse=False, enrich=None):
         state = self.state
         info = state.nodes.snapshots.get(node_id)
         if not info or info.get('bootId') != boot:
             return False
         with state.store._lock:
             db = state.store._db
-            old = db.execute('SELECT * FROM router_context_windows WHERE node_id=? AND model=?', (node_id,model)).fetchone()
+            old = db.execute(WINDOW, (node_id, model)).fetchone()
             if old and old['boot_id'] == boot:
                 if old['source'] == 'router-catalog' and source != 'router-catalog' and old['effective'] is not None and time.time()-old['observed'] <= FRESH_SECONDS:
                     return False
@@ -36,25 +57,50 @@ class ContextWindows:
                     return False
                 if source == old['source'] and (epoch[0],epoch[1],order) <= (old['binding_created'],old['turn_created'],old['request_order']):
                     return False
-            db.execute('INSERT INTO router_context_windows VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node_id,model) DO UPDATE SET boot_id=excluded.boot_id,effective=excluded.effective,full=excluded.full,source=excluded.source,binding_created=excluded.binding_created,turn_created=excluded.turn_created,request_order=excluded.request_order,revision=excluded.revision,observed=excluded.observed',
-                (node_id,model,boot,effective,full,source,*epoch,order,revision,time.time()))
+                if (may_reuse and effective and old['source'] == 'session-sdk'
+                        and old['resolved'] == resolved and old['full'] and old['full'] >= effective
+                        and time.time() - old['observed'] <= FRESH_SECONDS):
+                    full = old['full']
+            with db:
+                if resolved is not None:
+                    db.execute('BEGIN IMMEDIATE')
+                    db.execute("""INSERT OR REPLACE INTO router_window_models
+                        (node_id,model,boot_id,request_order,resolved) VALUES (?,?,?,?,?)""",
+                        (node_id,model,boot,order,resolved))
+                db.execute("""INSERT INTO router_context_windows VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(node_id,model) DO UPDATE SET boot_id=excluded.boot_id,
+                    effective=excluded.effective,full=excluded.full,source=excluded.source,
+                    binding_created=excluded.binding_created,turn_created=excluded.turn_created,
+                    request_order=excluded.request_order,revision=excluded.revision,observed=excluded.observed""",
+                    (node_id,model,boot,effective,full,source,*epoch,order,revision,time.time()))
+            if enrich is not None and may_reuse and full is not None:
+                enrich['fullTokens'] = full
         return True
 
-    def observe(self, binding, context, order, turn_created=None):
+    def observe(self, binding, context, order, turn_created=None, *, enrich=False):
         if not isinstance(context,dict):
             return False
         model = binding['model']
         info = self.state.nodes.snapshots.get(binding['node_id']) or {}
-        names = {model} | {m.get('resolved') for m in info.get('models',[]) if m.get('value') == model}
-        if context.get('model') not in names:
+        resolved = resolved_model(info, model)
+        if not resolved or context.get('model') not in (model, resolved):
             return False
         # maxTokens is the effective capacity already normalized by Router, never total usage.
         value = positive(context.get('maxTokens'))
+        full = positive(context.get('fullTokens'))
+        if not value or (full and full < value):
+            full = None
+        # A session observation must name the actual model before it can
+        # establish or reuse a full capacity for a moving alias.
+        if context['model'] != resolved:
+            full = None
+        may_reuse = context['model'] == resolved and context.get('fullTokens') is None
         if turn_created is None:
             row = self.state.store._one('SELECT MAX(created) AS ts FROM router_operations WHERE session_id=? AND turn_id IS NOT NULL AND finished=1', (binding['id'],))
             turn_created = (row or {}).get('ts') or 0
-        return self.save(binding['node_id'],model,binding['boot_id'],value,None,'session-sdk',
-                         (binding['created'],turn_created),order)
+        return self.save(binding['node_id'],model,binding['boot_id'],value,full,'session-sdk',
+                         (binding['created'],turn_created),order, resolved=resolved,
+                         may_reuse=may_reuse, enrich=context if enrich else None)
 
     def catalog(self):
         for node_id, info in self.state.nodes.snapshots.items():
@@ -83,12 +129,15 @@ class ContextWindows:
         values, fulls, sources = [], [], []
         status = 'unknown'
         for node in candidates:
-            row = self.state.store._one('SELECT * FROM router_context_windows WHERE node_id=? AND model=?',(node.node_id,model))
+            row = self.state.store._one(WINDOW, (node.node_id, model))
             info = nodes.snapshots.get(node.node_id)
             if not row:
                 return {'context_window':None,'context_full_window':None,'context_status':'unknown','limits_source':'unknown','context_source':'unknown'}
             if not info or row['boot_id'] != info.get('bootId') or time.monotonic()-info.get('observed',0) > FRESH_SECONDS:
                 status = 'unavailable'
+            elif (row['source'] == 'session-sdk'
+                  and (row['resolved'] or model) != resolved_model(info, model)):
+                status = 'unknown'
             elif time.time()-row['observed'] > FRESH_SECONDS:
                 status = 'stale'
             elif row['effective'] is None:
