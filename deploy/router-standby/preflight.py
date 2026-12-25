@@ -22,10 +22,15 @@ def unique_fields(pairs):
     return fields
 
 
-def node_boot(port, expected_id, token, expected_boot=None):
+def node_boot(port, expected_id, token, expected_boot=None, *, verify_socket=None):
     # Ограничение относится только к диагностическому GET на loopback.
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
+        if verify_socket is not None:
+            conn.connect()
+            # Never reconnect to an unverified listener, even if this socket closes.
+            conn.auto_open = False
+            verify_socket(conn.sock)
         headers = {"X-Atlas-Token": token, "X-Atlas-Node": expected_id}
         if expected_boot is not None:
             headers["X-Atlas-Boot"] = expected_boot
@@ -78,7 +83,13 @@ def configured_nodes(env):
     return nodes
 
 
-def verify_node(name, node, saved_boot=None):
+def unavailable(exc):
+    return isinstance(exc, (TimeoutError, ConnectionRefusedError)) or (
+        isinstance(exc, ValueError) and str(exc) in {"HTTP 502", "HTTP 503", "HTTP 504"}
+    )
+
+
+def verify_node(name, node, saved_boot=None, *, unavailable_standby=None):
     ports, expected_id, token = node
     checks = ["DIRECT", "STANDBY"]
     if "FILE_DIRECT" in ports:
@@ -88,6 +99,9 @@ def verify_node(name, node, saved_boot=None):
         try:
             candidate = node_boot(ports[role], expected_id, token, candidate)
         except (OSError, http.client.HTTPException, ValueError) as exc:
+            if role == "STANDBY" and unavailable_standby is not None and unavailable(exc):
+                # This observation is only a wake-up hint, never a new pin.
+                unavailable_standby[name] = candidate
             raise ValueError(f"{name} {role} ({ports[role]}): {exc}") from None
         if candidate == saved_boot:
             # The existing proof remains valid. No new pin is being admitted.
@@ -158,7 +172,7 @@ def save_pins(path, contents):
         pending_path.unlink(missing_ok=True)
 
 
-def update_pins(env, path, *, reconcile):
+def update_pins(env, path, *, reconcile, unavailable_standby=None):
     nodes = configured_nodes(env)
     with writer_lock(path):
         try:
@@ -181,7 +195,7 @@ def update_pins(env, path, *, reconcile):
         failures = []
         for name, node in nodes.items():
             try:
-                verified_boot = verify_node(name, node, saved[name])
+                verified_boot = verify_node(name, node, saved[name], unavailable_standby=unavailable_standby)
             except ValueError as exc:
                 failures.append(str(exc))
                 continue
