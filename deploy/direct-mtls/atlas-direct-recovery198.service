@@ -1,0 +1,27 @@
+[Unit]
+Description=Validate a changed Atlas direct Router pair against the pinned SSH link
+After=atlas-mtls-probes.service atlas-gate-link.service
+
+[Service]
+Type=oneshot
+# A normal backup failure without a new boot must not trigger more probes.
+EnvironmentFile=/etc/atlas/router-standby/runtime.env
+EnvironmentFile=/etc/atlas/router-direct/routes.env
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/atlas-direct-recovery198/recover.py --on-failure
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SYS_PTRACE
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+ReadWritePaths=/usr/local/lib/atlas-direct-656 /var/lib/private/atlas-mtls-pins/.pins.lock
+ReadOnlyPaths=/usr/local/lib/atlas-direct-656/path_checks.lua /usr/local/lib/atlas-direct-656/selector.env
+InaccessiblePaths=/etc/atlas/gate-link/id_ed25519
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+TimeoutStartSec=90
