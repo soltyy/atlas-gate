@@ -3,12 +3,15 @@ import copy
 import hashlib
 import json
 
+import pytest
+
 from atlas_gate.gate.operations import body_sha256
 from .test_network_gate import create, events, network  # noqa: F401
 from .test_recovery_coordinator import ack_body, inventory, post
 
 
-async def test_accepted_esc_output_preserves_edt_manifest_and_original_receipt(network, monkeypatch):
+@pytest.mark.parametrize("old_ledger", [False, True])
+async def test_accepted_esc_output_preserves_edt_manifest_and_original_receipt(network, monkeypatch, old_ledger):
     client, app, routers, _, _, other = network
     state = app.state.gate
     sid = await create(client)
@@ -41,6 +44,9 @@ async def test_accepted_esc_output_preserves_edt_manifest_and_original_receipt(n
                 journal.command(rid), journal.receipt(binding["local_id"], turn),
                 state.store._all("SELECT * FROM usage WHERE kind='agent'"))
 
+    if old_ledger:
+        # Simulate the durable shape read after ALTER of a Gate 0.4.68 database.
+        state.store._exec("UPDATE router_operations SET jackson_sha256=NULL WHERE id=?", (rid,))
     initial = facts()
     assert initial[0]["body_sha256"] == body_sha256(output)
     assert initial[0]["state"] == initial[1]["state"] == "complete"
@@ -76,9 +82,21 @@ async def test_accepted_esc_output_preserves_edt_manifest_and_original_receipt(n
         bad = copy.deepcopy(manifest)
         bad["operations"][1]["bodySha256"] = hashlib.sha256(wrong).hexdigest()
         denied = await client.post(cases, json=bad, headers={"Idempotency-Key": "wrong-" + label})
-        assert denied.status_code == 409 and "recovery_source_conflict" in denied.text, denied.text
+        assert denied.status_code == 409
+        assert denied.json()["error"]["code"] == (
+            "recovery_tool_digest_unregistered" if old_ledger else "recovery_source_conflict")
     assert not state.store._all("SELECT id FROM recovery_cases")
+    if old_ledger:
+        historical = copy.deepcopy(manifest)
+        refused = await client.post(cases, json=historical, headers={"Idempotency-Key": "old-case"})
+        assert refused.status_code == 409 and refused.json()["error"]["code"] == "recovery_tool_digest_unregistered"
+        assert not state.store._all("SELECT id FROM recovery_cases")
+        result["bodySha256"] = body_sha256(output)
     plan = await post(client, cases, manifest, "case")
+    if old_ledger:
+        for key_used in ("case", "old-case"):
+            refused = await client.post(cases, json=historical, headers={"Idempotency-Key": key_used})
+            assert refused.status_code == 409 and refused.json()["error"]["code"] == "recovery_source_conflict"
     assert plan["sourceManifestSha256"] == body_sha256(manifest)
     assert plan["next"]["businessDispatchAllowed"] is False
     persisted = state.store._one("SELECT manifest FROM recovery_cases WHERE id=?", (plan["recoveryId"],))
@@ -107,3 +125,18 @@ async def test_accepted_esc_output_preserves_edt_manifest_and_original_receipt(n
     assert all(method == "GET" or (method, target) == ("POST", "/v1/recovery/cases")
                for method, target in calls), calls
     assert facts() == initial
+
+
+def test_escape_digest_distinguishes_literal_sequences_and_preserves_canonical_hash():
+    from atlas_gate.gate.operations import jackson_result_sha256
+    for ch in "\x0b\x0e\x0f\x1a\x1b\x1c\x1d\x1e\x1f":
+        for prefix in ("", "\\", "\\\\", "\\\\\\", "\\u001b", "😸\n\b\f\r\t"):
+            dto = dict(callId="a", content=prefix + ch, isError=True)
+            plain = json.dumps(dto, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            java = plain[:-len(r'\u001b","isError":true}')] + ("\\u%04X" % ord(ch)) + '","isError":true}'
+            assert json.loads(java) == dto
+            assert jackson_result_sha256(dto) == hashlib.sha256(java.encode()).hexdigest()
+            assert body_sha256(dto) == hashlib.sha256(plain.encode()).hexdigest()
+    assert jackson_result_sha256(dict(dto, content=r"\u001b")) is None
+    assert jackson_result_sha256(dict(dto, attachments=[])) is None
+    assert jackson_result_sha256(dict(dto, isError=1)) is None

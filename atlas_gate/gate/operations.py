@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 import time
 import uuid
 import weakref
@@ -18,13 +19,12 @@ def body_sha256(body):
 def jackson_result_sha256(body):
     """Legacy EDT uses upper-case hex for C0 escapes. Never rewrite a literal backslash."""
     if (not isinstance(body, dict) or set(body) != {"callId", "content", "isError"}
-            or not isinstance(body["callId"], str) or not body["callId"].isascii()
+            or not isinstance(body["callId"], str) or not body["callId"].isascii() or not body["callId"].isprintable()
             or not isinstance(body["content"], str) or type(body["isError"]) is not bool):
         return None
     content = body["content"]
     if not any(ch in content for ch in "\x0b\x0e\x0f\x1a\x1b\x1c\x1d\x1e\x1f"):
         return None
-    import re
     # Match escaped backslashes first so that "\\u001b" remains six literal characters.
     encoded = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     upper = re.sub(r"\\\\|\\u00[01][a-f]", lambda m: m[0][:4] + m[0][4:].upper(), encoded)
@@ -99,8 +99,6 @@ class Operations:
             store._exec("ALTER TABLE router_operations ADD COLUMN boot_id TEXT")
         if "jackson_sha256" not in columns:
             store._exec("ALTER TABLE router_operations ADD COLUMN jackson_sha256 TEXT")
-        if "jackson_turn_id" not in columns:
-            store._exec("ALTER TABLE router_operations ADD COLUMN jackson_turn_id TEXT")
         if 'body_sha256' not in columns:
             store._exec('ALTER TABLE router_operations ADD COLUMN body_sha256 TEXT')
         if 'steer' not in columns:
@@ -426,7 +424,7 @@ class Operations:
         if addressed and (not isinstance(envelope, dict) or envelope.get('requestId') != op['id']):
             raise ValueError('child steer journal identity mismatch')
         confirmed = completed_response(envelope, op['id'], operation=op,
-                                       require_id=require_id or file_upload_path(op['method'], op['path']))
+                                       require_id=require_id or bool(op.get("jackson_sha256")) or file_upload_path(op['method'], op['path']))
         if confirmed is not None:
             self.complete(op['id'], confirmed, steer_receipt=envelope.get('steer'))
         elif op.get('steer') and isinstance(envelope, dict) and envelope.get('steer') is not None:

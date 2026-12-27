@@ -102,16 +102,13 @@ def _result_digest_matches(row, operation, manifest):
     call, turn = operation.get("callId"), operation.get("turnId")
     if (operation["kind"] != "tool_result" or not call or not turn
             or row["jackson_sha256"] != operation["bodySha256"]
-            or row["state"] != "complete" or row["status"] != 200 or row["method"] != "POST"
+            or row["method"] != "POST" or not row["body_sha256"]
             or operation["requestId"] != f"tool-result:{row['session_id']}:{call}"
-            or row["turn_id"] not in (None, turn) or row["jackson_turn_id"] not in (None, turn)
+            or row["turn_id"] not in (None, turn)
             or [item.get("turnId") for item in manifest["operations"] if item["kind"] == "prompt"] != [turn]):
         return False
-    try:
-        receipt = json.loads(row["response"])
-    except (ValueError, TypeError):
-        return False
-    return isinstance(receipt, dict) and receipt.get("status") == "accepted" and receipt.get("callId") == call
+    # Matching a digest permits a lookup. It never proves completion or delivery.
+    return True
 
 
 class Operation(BaseModel):
@@ -431,6 +428,35 @@ class Recovery:
             self._request(db, device, key, "seal:" + inventory_id, body, result)
             return result
 
+    def _unregistered_digest_conflict(self, device, key, inventory, body, binding, operation, row):
+        """A corrected case needs a fresh key. Never infer absence from a generic 409."""
+        call, turn = operation.get("callId"), operation.get("turnId")
+        if (operation["kind"] != "tool_result" or not call or not turn or row["jackson_sha256"]
+                or not row["body_sha256"] or row["body_sha256"] == operation["bodySha256"]
+                or row["device_id"] != device.device_id or row["session_id"] != binding["id"]
+                or row["node_id"] != binding["node_id"] or row["turn_id"] not in (None, turn)
+                or row["method"] != "POST" or row["path"] != "/v1/sessions/" + quote(binding["local_id"], safe="") + "/tool_result"
+                or operation["requestId"] != f"tool-result:{binding['id']}:{call}"
+                or row["state"] != "complete" or row["status"] != 200
+                or [op.get("turnId") for op in body["operations"] if op["kind"] == "prompt"] != [turn]):
+            return False
+        try:
+            ack = json.loads(row["response"])
+        except (ValueError, TypeError):
+            return False
+        if (not isinstance(ack, dict) or ack.get("ok") is not True
+                or ack.get("status") != "accepted" or ack.get("callId") != call):
+            return False
+        # The immutable stored digest rejects this manifest on every attempt.
+        # Check both the registration and the case in the same SQLite snapshot.
+        return bool(self.store._one(
+            "SELECT 1 FROM recovery_sources s JOIN recovery_branches b ON b.inventory_id=s.inventory_id "
+            "WHERE b.id=? AND s.inventory_id=? AND s.source_ref=? AND s.run_id=? AND s.session_id=? "
+            "AND NOT EXISTS(SELECT 1 FROM recovery_requests WHERE device_id=? AND org=? AND key=?) "
+            "AND NOT EXISTS(SELECT 1 FROM recovery_cases WHERE branch_id=b.id AND run_id=s.run_id AND session_id=s.session_id)",
+            (inventory["branch_id"], inventory["id"], body["sourceRef"], body["sourceRunId"], binding["id"],
+             device.device_id, device.org, key)))
+
     def create_case(self, device, request, body, key):
         inventory = self._inventory(body["inventoryId"], device)
         source = body["source"]
@@ -475,6 +501,8 @@ class Recovery:
             if old_op and (old_op["session_id"] != binding["id"] or not old_op["path"].endswith("/" + kind)
                            or old_op["body_sha256"] and not _result_digest_matches(old_op, operation, body)
                            or kind == "prompt" and old_op["turn_id"] != operation["turnId"]):
+                if self._unregistered_digest_conflict(device, key, inventory, body, binding, operation, old_op):
+                    _fail("recovery_tool_digest_unregistered", "Сверьте SHA сохранённого результата. Case не зарегистрирован")
                 _fail("recovery_source_conflict", "Исходный manifest не соответствует Gate operation ledger")
         with self.transaction() as db:
             old = self._request(db, device, key, "case", body)
@@ -773,7 +801,9 @@ class Recovery:
                 response = json.loads(row["response"])
             except (TypeError, ValueError):
                 return False
-            return isinstance(response, dict) and response.get("status") == "accepted" and response.get("callId") == operation["callId"]
+            return (isinstance(response, dict) and response.get("status") == "accepted"
+                    and response.get("callId") == operation["callId"]
+                    and (row["body_sha256"] == operation["bodySha256"] or response.get("ok") is True))
 
         siblings = db.execute(
             "SELECT c.id,c.manifest FROM recovery_cases c JOIN recovery_inventories i ON i.id=c.inventory_id"
@@ -979,7 +1009,7 @@ class Recovery:
             return None
         event = self._callback_event(journal, operation)
         if (event is None
-                or (not scoped and not await self._unique_closed_callback(binding, device, path, turn, call, journals))
+                or (not scoped and not await self.unique_callback(binding, device, path, turn, call, journals))
                 or not self._no_tool_delivery(device, binding, key, call, closed_callback=True)):
             return None
         return {"operation": operation, "sessionId": binding["id"], "turnId": turn, "callId": call,
@@ -1004,7 +1034,7 @@ class Recovery:
             return None
         return event if digest == operation["bodySha256"] else None
 
-    async def _unique_closed_callback(self, binding, device, path, turn, call, journals):
+    async def unique_callback(self, binding, device, path, turn, call, journals):
         # A legacy interrupt addresses a session. A callId reused by a different turn cannot identify its owner.
         prompts = self.store._all(
             "SELECT id,created,device_id,node_id,boot_id,method,path,turn_id,state,status,response,"
@@ -1097,7 +1127,7 @@ class Recovery:
             if kind != "tool_effect" and op and (op["state"] != "complete" or tool_result_not_sent(op)):
                 try:
                     response = await self.state.nodes.request(binding["node_id"], "GET", "/v1/commands/" + quote(oid, safe=""))
-                    confirmed = completed_response(response.json(), oid) if response.status_code == 200 else None
+                    confirmed = completed_response(response.json(), oid, require_id=bool(op.get("jackson_sha256"))) if response.status_code == 200 else None
                     if confirmed is not None:
                         self.state.operations.complete(oid, confirmed)
                         op = self.store._one("SELECT * FROM router_operations WHERE id=?", (oid,))
@@ -1149,6 +1179,9 @@ class Recovery:
                         outcome["outcome"], action_kind = "rejected", "resolve_source_checkpoint"
                         payload = {"operation": operation, "status": 404, "response": {"recovery": {
                             "deliveryState": "not_sent", "code": "dead_transport_before_admission"}}}
+                elif (kind == "tool_result" and op["body_sha256"] != operation["bodySha256"]
+                      and (op["status"] != 200 or not isinstance(response, dict) or response.get("ok") is not True)):
+                    outcome["outcome"] = "outcome_unknown"
                 elif op["status"] >= 400 and (kind == "tool_result" or self._not_sent(response)):
                     outcome["outcome"] = "rejected"
                     payload, action_kind = {"operation": operation, "status": op["status"], "response": response}, "resolve_source_checkpoint"
@@ -1157,8 +1190,8 @@ class Recovery:
                 elif kind == "tool_result":
                     if response.get("callId") != operation["callId"] or response.get("status") != "accepted":
                         outcome["outcome"] = "outcome_unknown"
-                    elif (op["body_sha256"] != operation["bodySha256"] and not op["jackson_turn_id"]
-                          and not await self._accepted_external_tool_result(
+                    elif (op["body_sha256"] != operation["bodySha256"]
+                          and not await self._verified_result_owner(
                               device, await runtime_binding(), operation, op, stopped_journals)):
                         outcome["outcome"] = "evidence_unavailable"
                     else:
@@ -1195,6 +1228,23 @@ class Recovery:
             outcomes.append(outcome)
         return await self._publish(device, request, case, manifest, binding, outcomes, actions, proofs, all_resolved)
 
+    async def _verified_result_owner(self, device, binding, operation, op, journals):
+        turn, call = operation["turnId"], operation["callId"]
+        path = "/v1/sessions/" + quote(binding["local_id"], safe="")
+        if op["node_id"] != binding["node_id"] or op["path"] != path + "/tool_result":
+            return False
+        if op["turn_id"] == turn:
+            return True
+        # Original legacy POSTs were not turn scoped. Consult read-only journals
+        # once per turn, declining ambiguous or incomplete attribution.
+        journal = await self._turn_journal(binding, turn, journals)
+        if (not journal or journal["payloadUnavailable"] or journal["terminal"].get("outcomeUnknown") is True
+                or journal["terminal"].get("kind") == "command_outcome_unknown"
+                or [event.get("id") for event in journal["events"] if event.get("type") == "tool_call"
+                    and event.get("callId") == call] != [turn]):
+            return False
+        return await self.unique_callback(binding, device, path, turn, call, journals)
+
     async def _accepted_external_tool_result(self, device, binding, operation, op, journals):
         """A tool input hash and a subsequently delivered output hash identify different bodies."""
         call, turn = operation.get("callId"), operation.get("turnId")
@@ -1222,7 +1272,7 @@ class Recovery:
             path = "/v1/sessions/" + quote(binding["local_id"], safe="")
             if (op["node_id"] != binding["node_id"] or op["method"] != "POST" or op["path"] != path + "/tool_result"
                     or not self._callback_event(journal, operation)
-                    or not await self._unique_closed_callback(binding, device, path, turn, call, journals)):
+                    or not await self.unique_callback(binding, device, path, turn, call, journals)):
                 return None
         return {"operation": operation, "sessionId": binding["id"], "turnId": turn,
                 "receipt": {"callId": call, "status": "accepted"}, "resultBodySha256": op["body_sha256"]}

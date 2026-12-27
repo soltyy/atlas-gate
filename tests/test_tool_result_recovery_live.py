@@ -17,7 +17,8 @@ from .test_network_gate import create, network  # noqa: F401
     "preflight", "legacy_preflight", "preflight_stop",
     "unregistered", "unregistered_late", "unregistered_stop",
 ])
-async def test_recover_exact_parallel_tool_result(network, monkeypatch, failure):
+@pytest.mark.parametrize("legacy_escape", [False, True])
+async def test_recover_exact_parallel_tool_result(network, monkeypatch, failure, legacy_escape):
     from atlas_router.backends.stub import StubSession
 
     client, app, routers, _, _, other = network
@@ -32,6 +33,11 @@ async def test_recover_exact_parallel_tool_result(network, monkeypatch, failure)
     key = f"tool-result:{sid}:{call}"
     recovery = f"{prefix}/turns/{turn}/tool-result-recovery"
     recovery_query = {"callId": call, "bodySha256": body_sha256(body)}
+    if legacy_escape:
+        import hashlib
+        body["content"] = "output\x1b[0m"
+        encoded = b'{"callId":"child-a","content":"output\\u001B[0m","isError":false}'
+        recovery_query["bodySha256"] = hashlib.sha256(encoded).hexdigest()
     retry_headers = {"Idempotency-Key": key, "X-Atlas-Tool-Result-Turn": turn}
     effects, prompts = [], []
     actual_request = state.nodes.clients[node].request
@@ -140,7 +146,7 @@ async def test_recover_exact_parallel_tool_result(network, monkeypatch, failure)
         assert turn_status["done"] and "toolCallbacks" not in turn_status
 
     result = (await client.get(recovery, params=recovery_query)).json()
-    assert result["requestId"] == key and result["bodySha256"] == body_sha256(body)
+    assert result["requestId"] == key and result["bodySha256"] == recovery_query["bodySha256"]
     assert result["outcome"] == ("accepted" if failure == "after" else "unknown")
     assert result["retryAllowed"] is (failure in ("before", "stop_race", "context_error", "preflight", "legacy_preflight") or unregistered)
     if unregistered:
