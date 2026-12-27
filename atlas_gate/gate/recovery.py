@@ -10,6 +10,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from collections import Counter, OrderedDict
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -97,6 +98,8 @@ class ApiSource(BaseModel):
 
 
 def _result_digest_matches(row, operation, manifest):
+    if operation["kind"] == "tool_result" and row["turn_id"] not in (None, operation.get("turnId")):
+        return False
     if row["body_sha256"] == operation["bodySha256"]:
         return True
     call, turn = operation.get("callId"), operation.get("turnId")
@@ -109,6 +112,13 @@ def _result_digest_matches(row, operation, manifest):
         return False
     # Matching a digest permits a lookup. It never proves completion or delivery.
     return True
+
+
+def _accepted_result(row, operation, response):
+    # Older canonical ACKs may omit ok. An explicit refusal never proves delivery.
+    return (row["status"] == 200 and isinstance(response, dict)
+            and response.get("status") == "accepted" and response.get("callId") == operation["callId"]
+            and response.get("ok", row["body_sha256"] == operation["bodySha256"]) is True)
 
 
 class Operation(BaseModel):
@@ -257,6 +267,8 @@ def _source_id(source):
 class Recovery:
     def __init__(self, state):
         self.state, self.store = state, state.store
+        # Only immutable terminal call IDs, never events, results or live state.
+        self._terminal_calls = OrderedDict()
         with self.store._lock:
             self.store._db.executescript(DDL)
             if "descriptor" not in {r[1] for r in self.store._db.execute("PRAGMA table_info(recovery_steps)")}:
@@ -801,9 +813,7 @@ class Recovery:
                 response = json.loads(row["response"])
             except (TypeError, ValueError):
                 return False
-            return (isinstance(response, dict) and response.get("status") == "accepted"
-                    and response.get("callId") == operation["callId"]
-                    and (row["body_sha256"] == operation["bodySha256"] or response.get("ok") is True))
+            return _accepted_result(row, operation, response)
 
         siblings = db.execute(
             "SELECT c.id,c.manifest FROM recovery_cases c JOIN recovery_inventories i ON i.id=c.inventory_id"
@@ -1034,8 +1044,8 @@ class Recovery:
             return None
         return event if digest == operation["bodySha256"] else None
 
-    async def unique_callback(self, binding, device, path, turn, call, journals):
-        # A legacy interrupt addresses a session. A callId reused by a different turn cannot identify its owner.
+    def _callback_turns(self, binding, device, path):
+        turns = set()
         prompts = self.store._all(
             "SELECT id,created,device_id,node_id,boot_id,method,path,turn_id,state,status,response,"
             "body_sha256,admission_rejection FROM router_operations"
@@ -1044,26 +1054,62 @@ class Recovery:
             if (prompt["device_id"] != device.device_id or prompt["node_id"] != binding["node_id"]
                     or prompt["method"] != "POST" or prompt["path"] != path + "/prompt"
                     or prompt["state"] != "complete" or type(prompt["status"]) is not int):
-                return False
+                return None
             if prompt["status"] >= 400:
                 if self.state.operations._prompt_rejection(prompt, device, binding, prompt["body_sha256"]):
                     continue
-                return False
+                return None
             other = prompt["turn_id"]
             if not other or not 200 <= prompt["status"] < 300:
-                return False
-            if other == turn:
-                continue
-            journal = await self._turn_journal(binding, other, journals)
-            if (not journal or journal["payloadUnavailable"] or not journal["events"] or journal["terminal"].get("outcomeUnknown") is True
-                    or journal["terminal"].get("kind") == "command_outcome_unknown"):
-                return False
-            last = journal["events"][-1]
-            if last.get("id") != other or last.get("type") != journal["terminal"]["type"] or last.get("willRetry") is True:
-                return False
-            for event in journal["events"]:
-                if event.get("type") == "tool_call" and (event.get("id") != other or not isinstance(event.get("callId"), str)
-                                                         or not event["callId"].strip() or event["callId"] == call):
+                return None
+            turns.add(other)
+        return turns
+
+    async def _callback_index(self, binding, turn, journals):
+        key = ("calls", binding["id"], turn)
+        if key in journals:
+            return journals[key]
+        pin = (binding["device_id"], binding["id"], binding["node_id"], binding["local_id"], binding["boot_id"], turn)
+        if binding["boot_id"] and turn not in journals and pin in self._terminal_calls:
+            self._terminal_calls.move_to_end(pin)
+            journals[key] = self._terminal_calls[pin]
+            return journals[key]
+        journals[key] = None
+        journal = await self._turn_journal(binding, turn, journals)
+        if (not journal or journal["payloadUnavailable"] or not journal["events"]
+                or journal["terminal"].get("outcomeUnknown") is True
+                or journal["terminal"].get("kind") == "command_outcome_unknown"):
+            return None
+        last = journal["events"][-1]
+        if last.get("id") != turn or last.get("type") != journal["terminal"]["type"] or last.get("willRetry") is True:
+            return None
+        calls = Counter()
+        for event in journal["events"]:
+            if event.get("type") == "tool_call":
+                call = event.get("callId")
+                if event.get("id") != turn or not isinstance(call, str) or not call.strip():
+                    return None
+                calls[call] += 1
+        journals[key] = calls
+        if binding["boot_id"] and len(calls) <= 2048 and all(len(call) <= 200 for call in calls):
+            self._terminal_calls[pin] = calls
+            if len(self._terminal_calls) > 64:
+                self._terminal_calls.popitem(last=False)
+        return calls
+
+    async def unique_callback(self, binding, device, path, turn, call, journals):
+        # Always reread prompt membership for a new observation. A prior
+        # unique match cannot be carried across a later prompt in this SID.
+        key = ("turns", binding["id"])
+        if key not in journals:
+            journals[key] = self._callback_turns(binding, device, path)
+        turns = journals[key]
+        if not turns or turn not in turns:
+            return False
+        for other in turns:
+            if other != turn:
+                calls = await self._callback_index(binding, other, journals)
+                if calls is None or call in calls:
                     return False
         return True
 
@@ -1154,7 +1200,10 @@ class Recovery:
                 elif kind == "prompt":
                     outcome["outcome"] = "accepted_running" if op["status"] < 400 else "outcome_unknown"
                     try:
-                        payload = await self._terminal(await runtime_binding(), operation["turnId"], manifest.get("observation", {}).get("lastAppliedSeq", 0))
+                        after = manifest.get("observation", {}).get("lastAppliedSeq", 0)
+                        payload = await self._terminal(await runtime_binding(), operation["turnId"], after)
+                        if after == 0:
+                            stopped_journals[operation["turnId"]] = payload
                     except GateError as failed:
                         payload = None
                         outcome["recoveryError"] = {"code": failed.code, "status": failed.status}
@@ -1188,11 +1237,10 @@ class Recovery:
                 elif op["status"] >= 400 or not isinstance(response, dict):
                     outcome["outcome"] = "outcome_unknown"
                 elif kind == "tool_result":
-                    if response.get("callId") != operation["callId"] or response.get("status") != "accepted":
+                    if not _accepted_result(op, operation, response):
                         outcome["outcome"] = "outcome_unknown"
-                    elif (op["body_sha256"] != operation["bodySha256"]
-                          and not await self._verified_result_owner(
-                              device, await runtime_binding(), operation, op, stopped_journals)):
+                    elif not await self._verified_result_owner(
+                            device, await runtime_binding(), operation, op, stopped_journals):
                         outcome["outcome"] = "evidence_unavailable"
                     else:
                         outcome["outcome"] = "accepted"
@@ -1231,19 +1279,19 @@ class Recovery:
     async def _verified_result_owner(self, device, binding, operation, op, journals):
         turn, call = operation["turnId"], operation["callId"]
         path = "/v1/sessions/" + quote(binding["local_id"], safe="")
-        if op["node_id"] != binding["node_id"] or op["path"] != path + "/tool_result":
+        if op["node_id"] != binding["node_id"] or op["method"] != "POST" or op["path"] != path + "/tool_result":
             return False
-        if op["turn_id"] == turn:
+        if op["turn_id"] is not None:
+            return op["turn_id"] == turn
+        if not await self.unique_callback(binding, device, path, turn, call, journals):
+            return False
+        # Pre-v1 arbitrary keys could be acknowledged before a terminal
+        # journal existed. A single admitted prompt is the only possible owner.
+        if (operation["requestId"] != f"tool-result:{binding['id']}:{call}"
+                and journals[("turns", binding["id"])] == {turn}):
             return True
-        # Original legacy POSTs were not turn scoped. Consult read-only journals
-        # once per turn, declining ambiguous or incomplete attribution.
-        journal = await self._turn_journal(binding, turn, journals)
-        if (not journal or journal["payloadUnavailable"] or journal["terminal"].get("outcomeUnknown") is True
-                or journal["terminal"].get("kind") == "command_outcome_unknown"
-                or [event.get("id") for event in journal["events"] if event.get("type") == "tool_call"
-                    and event.get("callId") == call] != [turn]):
-            return False
-        return await self.unique_callback(binding, device, path, turn, call, journals)
+        calls = await self._callback_index(binding, turn, journals)
+        return calls is not None and calls[call] == 1
 
     async def _accepted_external_tool_result(self, device, binding, operation, op, journals):
         """A tool input hash and a subsequently delivered output hash identify different bodies."""
@@ -1251,11 +1299,12 @@ class Recovery:
         key = f"tool-result:{binding['id']}:{call}"
         if (operation["requestId"] != key or not op or op["device_id"] != device.device_id
                 or op["session_id"] != binding["id"] or not op["path"].endswith("/tool_result")
-                or op["state"] != "complete" or not 200 <= op["status"] < 300 or not op["body_sha256"]):
+                or op["state"] != "complete" or op["status"] != 200 or not op["body_sha256"]):
             return None
         try:
             response = json.loads(op["response"])
-            if not isinstance(response, dict) or response.get("callId") != call or response.get("status") != "accepted":
+            if (not isinstance(response, dict) or response.get("callId") != call
+                    or response.get("status") != "accepted" or response.get("ok", True) is not True):
                 return None
             if turn not in journals:
                 journals[turn] = await self._terminal(binding, turn, 0)
@@ -1270,10 +1319,11 @@ class Recovery:
             return None
         if operation.get("stopRequestId"):
             path = "/v1/sessions/" + quote(binding["local_id"], safe="")
-            if (op["node_id"] != binding["node_id"] or op["method"] != "POST" or op["path"] != path + "/tool_result"
-                    or not self._callback_event(journal, operation)
+            if (not self._callback_event(journal, operation)
                     or not await self.unique_callback(binding, device, path, turn, call, journals)):
                 return None
+        if not await self._verified_result_owner(device, binding, operation, op, journals):
+            return None
         return {"operation": operation, "sessionId": binding["id"], "turnId": turn,
                 "receipt": {"callId": call, "status": "accepted"}, "resultBodySha256": op["body_sha256"]}
 

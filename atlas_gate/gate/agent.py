@@ -1400,6 +1400,9 @@ async def agent_tool_result(sid: str, body: ToolResultRequest, request: Request,
                 turn_id=turn_id, nodes=state.nodes, body_digest=digest)
         try:
             proof = await _tool_recovery_state(state, binding, op, turn_id, body.callId)
+            if (proof and not op["turn_id"] and not await state.recovery.unique_callback(
+                    binding, device, _path(binding, ""), turn_id, body.callId, {})):
+                proof = None
         except (GateError, ValueError):
             proof = None
         if proof is None:
@@ -1498,7 +1501,7 @@ async def tool_result_recovery(sid: str, turn_id: str, callId: str, bodySha256: 
         current = await _control_receipt(state, op) if registered else None
         try:
             proof = await _tool_recovery_state(state, binding, op, turn_id, callId)
-            if (proof and registered and op.get("jackson_sha256") and not op["turn_id"]
+            if (proof and registered and not op["turn_id"]
                     and not await state.recovery.unique_callback(
                         binding, device, _path(binding, ""), turn_id, callId, {})):
                 # A session-scoped command receipt is not a receipt for a reused
@@ -1513,7 +1516,7 @@ async def tool_result_recovery(sid: str, turn_id: str, callId: str, bodySha256: 
         except (ValueError, TypeError):
             receipt = None
         if isinstance(receipt, dict) and receipt.get("callId") == callId:
-            if (current["status"] == 200 and receipt.get("status") == "accepted"
+            if (current["status"] == 200 and receipt.get("status") == "accepted" and receipt.get("ok", True) is True
                     and (current["body_sha256"] == bodySha256
                          or receipt.get("ok") is True and proof.get("commandState") == "complete")):
                 outcome = "accepted"
