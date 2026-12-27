@@ -20,7 +20,7 @@ from ..sdk_tools import SdkTools, permitted
 from .state import Device
 from .attachments import node_attachments, validate_prompt, validate_tool_result
 from .reasoning import model_policy, validate_new_prompt
-from .operations import body_sha256, legacy_tools_not_sent, tool_result_not_sent
+from .operations import body_sha256, jackson_result_sha256, legacy_tools_not_sent, tool_result_not_sent
 from .receipts import file_upload_path
 from . import idle_files, turn_stop
 from .token_usage import accountable_terminal
@@ -1376,7 +1376,8 @@ async def agent_tool_result(sid: str, body: ToolResultRequest, request: Request,
         if request.headers.get("idempotency-key") != key or request.query_params:
             raise GateError(409, "tool_result_recovery_mismatch", "Требуется исходный ключ результата")
         raw = await request.body()
-        digest = body_sha256(json.loads(raw))
+        original = json.loads(raw)
+        digest = body_sha256(original)
         op = _original_tool_operation(state, device, binding, turn_id, body.callId, digest)
         if body.attachments:
             validate_tool_result(body, await _bound_attachments(state, binding))
@@ -1384,7 +1385,8 @@ async def agent_tool_result(sid: str, body: ToolResultRequest, request: Request,
         if op is None:
             candidate = _unregistered_tool_operation(state, device, binding, turn_id, body.callId)
             _check_tool_admission(state, device, binding, candidate, body.callId, digest,
-                                  request.headers.get("x-atlas-tool-result-admission", ""))
+                                  request.headers.get("x-atlas-tool-result-admission", ""),
+                                  alternate=jackson_result_sha256(original))
             try:
                 proof = await _tool_recovery_state(state, binding, candidate, turn_id, body.callId)
             except (GateError, ValueError):
@@ -1398,6 +1400,9 @@ async def agent_tool_result(sid: str, body: ToolResultRequest, request: Request,
                 turn_id=turn_id, nodes=state.nodes, body_digest=digest)
         try:
             proof = await _tool_recovery_state(state, binding, op, turn_id, body.callId)
+            if (proof and not op["turn_id"] and not await state.recovery.unique_callback(
+                    binding, device, _path(binding, ""), turn_id, body.callId, {})):
+                proof = None
         except (GateError, ValueError):
             proof = None
         if proof is None:
@@ -1408,12 +1413,14 @@ async def agent_tool_result(sid: str, body: ToolResultRequest, request: Request,
     return await _delegate(request, device, sid, "POST", "/tool_result", tool_result=body)
 
 
-def _original_tool_operation(state, device, binding, turn_id, call_id, digest):
+def _original_tool_operation(state, device, binding, turn_id, call_id, digest, *, lookup=False):
     key = f"tool-result:{binding['id']}:{call_id}"
     op = state.store._one(
         "SELECT * FROM router_operations WHERE id=? AND device_id=? AND session_id=? AND method='POST' AND path=?",
         (state.operations.key(device, key), device.device_id, binding["id"], _path(binding, "/tool_result")))
-    if op and (op["body_sha256"] != digest or not turn_id or op["turn_id"] not in (None, turn_id)):
+    alternate = lookup and op and op.get("jackson_sha256") and op["jackson_sha256"] == digest
+    if op and ((op["body_sha256"] != digest and not alternate) or not turn_id
+               or op["turn_id"] not in (None, turn_id)):
         raise GateError(409, "tool_result_recovery_mismatch", "Ход или хеш исходного результата не совпадает")
     return op
 
@@ -1431,7 +1438,7 @@ def _tool_admission_identity(device, binding, op, call_id, digest):
             "nodeId": op["node_id"], "bootId": op["boot_id"]}
 
 
-def _check_tool_admission(state, device, binding, op, call_id, digest, token):
+def _check_tool_admission(state, device, binding, op, call_id, digest, token, *, alternate=None):
     try:
         claims = jwt.decode(token, state.key.public, algorithms=["EdDSA"],
                             audience="atlas-gate:tool-result-admission",
@@ -1439,6 +1446,10 @@ def _check_tool_admission(state, device, binding, op, call_id, digest, token):
     except jwt.InvalidTokenError as failed:
         raise GateError(409, "tool_result_admission_mismatch",
                         "Требуется действующее разрешение доставки исходного результата") from failed
+    # Both hashes are derived locally from the submitted DTO. Only the exact
+    # signed identity is accepted; begin() still binds the canonical body.
+    if alternate and claims.get("bodySha256") == alternate:
+        digest = alternate
     expected = _tool_admission_identity(device, binding, op, call_id, digest)
     if any(claims.get(key) != value for key, value in expected.items()):
         raise GateError(409, "tool_result_admission_mismatch", "Разрешение принадлежит другому результату")
@@ -1478,7 +1489,7 @@ async def tool_result_recovery(sid: str, turn_id: str, callId: str, bodySha256: 
     state = gate(request)
     binding = state.routing.get(sid, device)
     _policy(state, device, binding, request, require_model=False)
-    op = _original_tool_operation(state, device, binding, turn_id, callId, bodySha256)
+    op = _original_tool_operation(state, device, binding, turn_id, callId, bodySha256, lookup=True)
     registered = op is not None
     if not registered:
         if request.query_params.get("initialAdmission") != "1":
@@ -1490,6 +1501,12 @@ async def tool_result_recovery(sid: str, turn_id: str, callId: str, bodySha256: 
         current = await _control_receipt(state, op) if registered else None
         try:
             proof = await _tool_recovery_state(state, binding, op, turn_id, callId)
+            if (proof and registered and not op["turn_id"]
+                    and not await state.recovery.unique_callback(
+                        binding, device, _path(binding, ""), turn_id, callId, {})):
+                # A session-scoped command receipt is not a receipt for a reused
+                # callId in another turn, even when both bodies are identical.
+                proof = None
         except (GateError, ValueError):
             proof = None
     outcome, retry = "unknown", False
@@ -1499,7 +1516,9 @@ async def tool_result_recovery(sid: str, turn_id: str, callId: str, bodySha256: 
         except (ValueError, TypeError):
             receipt = None
         if isinstance(receipt, dict) and receipt.get("callId") == callId:
-            if current["status"] == 200 and receipt.get("status") == "accepted":
+            if (current["status"] == 200 and receipt.get("status") == "accepted" and receipt.get("ok", True) is True
+                    and (current["body_sha256"] == bodySha256
+                         or receipt.get("ok") is True and proof.get("commandState") == "complete")):
                 outcome = "accepted"
             elif current["status"] == 409 and receipt.get("status") == "turn_not_waiting":
                 outcome = "closed"
