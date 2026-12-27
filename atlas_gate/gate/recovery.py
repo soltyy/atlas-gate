@@ -96,6 +96,24 @@ class ApiSource(BaseModel):
     model: str = Field(min_length=1, max_length=200)
 
 
+def _result_digest_matches(row, operation, manifest):
+    if row["body_sha256"] == operation["bodySha256"]:
+        return True
+    call, turn = operation.get("callId"), operation.get("turnId")
+    if (operation["kind"] != "tool_result" or not call or not turn
+            or row["jackson_sha256"] != operation["bodySha256"]
+            or row["state"] != "complete" or row["status"] != 200 or row["method"] != "POST"
+            or operation["requestId"] != f"tool-result:{row['session_id']}:{call}"
+            or row["turn_id"] not in (None, turn) or row["jackson_turn_id"] not in (None, turn)
+            or [item.get("turnId") for item in manifest["operations"] if item["kind"] == "prompt"] != [turn]):
+        return False
+    try:
+        receipt = json.loads(row["response"])
+    except (ValueError, TypeError):
+        return False
+    return isinstance(receipt, dict) and receipt.get("status") == "accepted" and receipt.get("callId") == call
+
+
 class Operation(BaseModel):
     model_config = ConfigDict(extra="allow", strict=True)
     kind: Literal["prompt", "tool_result", "compact", "tools", "interrupt", "tool_effect", "api_attempt"]
@@ -455,7 +473,7 @@ class Recovery:
                 _fail("recovery_source_conflict", "API attempt key/body не соответствуют manifest")
             old_op = None if api or kind == "tool_effect" else self.store._one("SELECT * FROM router_operations WHERE id=?", (self.state.operations.key(device, operation["requestId"]),))
             if old_op and (old_op["session_id"] != binding["id"] or not old_op["path"].endswith("/" + kind)
-                           or old_op["body_sha256"] and old_op["body_sha256"] != operation["bodySha256"]
+                           or old_op["body_sha256"] and not _result_digest_matches(old_op, operation, body)
                            or kind == "prompt" and old_op["turn_id"] != operation["turnId"]):
                 _fail("recovery_source_conflict", "Исходный manifest не соответствует Gate operation ledger")
         with self.transaction() as db:
@@ -749,7 +767,7 @@ class Recovery:
             row = db.execute("SELECT * FROM router_operations WHERE id=?", (oid,)).fetchone()
             if (not row or row["device_id"] != case["device_id"] or row["session_id"] != case["session_id"]
                     or not row["path"].endswith("/tool_result") or row["state"] != "complete"
-                    or not 200 <= row["status"] < 300 or row["body_sha256"] != operation["bodySha256"]):
+                    or not 200 <= row["status"] < 300 or not _result_digest_matches(row, operation, manifest)):
                 return False
             try:
                 response = json.loads(row["response"])
@@ -1073,7 +1091,7 @@ class Recovery:
             oid = self.state.operations.key(device, request_id)
             op = self.store._one("SELECT * FROM router_operations WHERE id=?", (oid,))
             if kind != "tool_effect" and op and (op["device_id"] != device.device_id or op["session_id"] != binding["id"]
-                       or not op["path"].endswith("/" + kind) or (op["body_sha256"] and op["body_sha256"] != operation["bodySha256"])
+                       or not op["path"].endswith("/" + kind) or (op["body_sha256"] and not _result_digest_matches(op, operation, manifest))
                        or (kind == "prompt" and op["turn_id"] != operation["turnId"])):
                 _fail("recovery_source_conflict", "Исходные key/body/turn не соответствуют command ledger")
             if kind != "tool_effect" and op and (op["state"] != "complete" or tool_result_not_sent(op)):
@@ -1139,6 +1157,10 @@ class Recovery:
                 elif kind == "tool_result":
                     if response.get("callId") != operation["callId"] or response.get("status") != "accepted":
                         outcome["outcome"] = "outcome_unknown"
+                    elif (op["body_sha256"] != operation["bodySha256"] and not op["jackson_turn_id"]
+                          and not await self._accepted_external_tool_result(
+                              device, await runtime_binding(), operation, op, stopped_journals)):
+                        outcome["outcome"] = "evidence_unavailable"
                     else:
                         outcome["outcome"] = "accepted"
                         payload, action_kind = {"operation": operation, "status": op["status"], "response": response}, "apply_saved_ack"
