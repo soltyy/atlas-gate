@@ -924,7 +924,12 @@ def _admission_negative(proof):
 
 
 async def _closed_prompt_absent(state, binding, op):
-    """Require the closed-journal contract, never infer it from a newer version."""
+    """An absent command is required for the existing admission fence."""
+    return await _closed_prompt_proof(state, binding, op, rejection=None)
+
+
+async def _closed_prompt_proof(state, binding, op, *, rejection):
+    """Match the command and closed journal on the same Router generation."""
     node, boot = op["node_id"], op["boot_id"]
     try:
         info = await state.nodes.probe(node)
@@ -946,8 +951,20 @@ async def _closed_prompt_absent(state, binding, op):
                 or "pendingTurnId" not in lifecycle or lifecycle["pendingTurnId"] is not None):
             return False
         turn = _path(binding, "/turns/" + quote(op["turn_id"], safe=""))
+        command = await state.nodes.request(node, "GET", "/v1/commands/" + op["id"], expected_boot=boot)
+        if rejection is None:
+            if command.status_code != 404 or command.json() != {"detail": "command_not_found"}:
+                return False
+        else:
+            from .receipts import completed_response
+            if (info.get("routerVersion") != "0.8.58" or info.get("nodeId") != node
+                    or "closed_prompt_absence_v1" not in info.get("capabilities", [])
+                    or command.status_code != 200 or type(lifecycle.get("version")) is not int):
+                return False
+            receipt = completed_response(command.json(), op["id"], require_id=True)
+            if receipt is None or receipt.status_code != 404 or receipt.json() != rejection:
+                return False
         checks = (
-            ("/v1/commands/" + op["id"], None, "command_not_found"),
             (turn + "/receipt", None, "receipt_not_found"),
             (turn + "/events", {"after": 0, "wait": 0}, f"сессия {binding['local_id']} не найдена"),
         )
@@ -956,7 +973,9 @@ async def _closed_prompt_absent(state, binding, op):
             if evidence.status_code != 404 or evidence.json() != {"detail": missing}:
                 return False
         latest = await state.nodes.probe(node)
-        return bool(latest and latest.get("bootId") == boot and not state.nodes.revoked(node))
+        return bool(latest and latest.get("bootId") == boot and not state.nodes.revoked(node)
+                    and (rejection is None or (latest.get("nodeId") == node
+                                               and latest.get("routerVersion") == "0.8.58")))
     except (GateError, ValueError, TypeError, AttributeError):
         return False
 

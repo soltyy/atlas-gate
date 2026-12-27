@@ -1019,6 +1019,31 @@ class Recovery:
                     return False
         return True
 
+    async def _dead_prompt_rejected(self, device, request, binding, op, operation, manifest, response):
+        # Router 0.8.58 closes this exact dead transport before begin_turn.
+        # Neither an arbitrary 404 nor missing events prove non-delivery.
+        from .agent import _closed_prompt_proof, _path
+        local = binding.get("local_id")
+        if (op["status"] != 404 or not local or not binding.get("sdk_id") or binding["status"] != "closed"
+                or op["method"] != "POST" or op["path"] != _path(binding, "/prompt")
+                or not op["finished"] or op["accounted"] or not op["boot_id"]
+                or op["boot_id"] != binding["boot_id"] or op["node_id"] != binding["node_id"]
+                or operation["bodySha256"] != op["body_sha256"]
+                or manifest.get("observation", {}).get("lastAppliedSeq", 0) != 0
+                or manifest["source"].get("historyAlias") not in (None, binding.get("sdk_alias"))
+                or response != {"detail": f"сессия {local} не найдена: умерла — sdk_steer_stopped_transport"}):
+            return False
+        if not await _closed_prompt_proof(self.state, binding, op, rejection=response):
+            return False
+        current = self.authorize(device, request, binding["id"], disclose=True)
+        return (all(current.get(k) == binding.get(k) for k in (
+                    "node_id", "boot_id", "local_id", "sdk_id", "sdk_alias", "route", "model", "status"))
+                and self.store._one("SELECT * FROM router_operations WHERE id=?", (op["id"],)) == op
+                and not self.store._one("SELECT 1 FROM router_usage_receipts WHERE session_id=? AND turn_id=?",
+                                        (binding["id"], op["turn_id"]))
+                and not self.store._one("SELECT 1 FROM router_operations WHERE session_id=? AND turn_id=? "
+                                        "AND id<>? AND path LIKE '%/prompt'", (binding["id"], op["turn_id"], op["id"])))
+
     async def observe(self, device, request, case_id):
         case = self._case(case_id, device, request)
         manifest = json.loads(case["manifest"])
@@ -1100,6 +1125,12 @@ class Recovery:
                     elif self._not_sent(response):
                         outcome["outcome"] = "rejected"
                         payload, action_kind = {"operation": operation, "status": op["status"], "response": response}, "resolve_source_checkpoint"
+                    elif (op["status"] == 404 and "recoveryError" not in outcome
+                          and await self._dead_prompt_rejected(device, request, binding, op, operation, manifest, response)):
+                        # A separate client proof. Preserve the raw 404, quota and original command.
+                        outcome["outcome"], action_kind = "rejected", "resolve_source_checkpoint"
+                        payload = {"operation": operation, "status": 404, "response": {"recovery": {
+                            "deliveryState": "not_sent", "code": "dead_transport_before_admission"}}}
                 elif op["status"] >= 400 and (kind == "tool_result" or self._not_sent(response)):
                     outcome["outcome"] = "rejected"
                     payload, action_kind = {"operation": operation, "status": op["status"], "response": response}, "resolve_source_checkpoint"
