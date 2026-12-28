@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from atlas_gate.gate.context_windows import ContextWindows
-from atlas_gate.gate.observations import periodic_by_node
+from atlas_gate.gate.routing import Routing
 from atlas_gate.gate.state import GateState
 from atlas_gate.gate.store import Store
 from .test_probe_isolation144 import node_pool, info
@@ -16,7 +16,7 @@ from .test_probe_isolation144 import node_pool, info
 async def test_ready_node_visible_while_peer_unavailable(tmp_path, observer):
     nodes = await node_pool(tmp_path)
     store = Store(str(tmp_path / "test.db"))
-    store._exec("CREATE TABLE router_bindings(node_id TEXT, status TEXT, created REAL, model TEXT)")
+    Routing(store, nodes)
     entered, release, published = asyncio.Event(), asyncio.Event(), asyncio.Event()
     calls = []
 
@@ -41,6 +41,7 @@ async def test_ready_node_visible_while_peer_unavailable(tmp_path, observer):
     state = SimpleNamespace(nodes=nodes, store=store, publish_contexts=publish)
     contexts = ContextWindows(state)
     pending = asyncio.create_task(contexts.poll() if observer == "contexts" else GateState.agent_backend_ok(state))
+    shared = None
     try:
         await asyncio.wait_for(entered.wait(), 2)
         shared = asyncio.create_task(nodes.probe("claude"))
@@ -53,48 +54,19 @@ async def test_ready_node_visible_while_peer_unavailable(tmp_path, observer):
     finally:
         release.set()
         await asyncio.gather(pending, return_exceptions=True)
-        await asyncio.gather(shared, return_exceptions=True)
+        if shared is not None:
+            await asyncio.gather(shared, return_exceptions=True)
         await nodes.close()
         store.close()
     assert (await shared)["bootId"] == "boot-claude"
     assert sorted(calls) == ["claude", "codex"]
 
 
-async def test_periodic_failure_slow_peer_and_shutdown():
-    pending = asyncio.Event()
-    stopped = asyncio.Event()
-    recovered = asyncio.Event()
-    calls = []
-
-    async def observe(key):
-        calls.append(key)
-        if key == "slow":
-            pending.set()
-            try:
-                await asyncio.Event().wait()
-            finally:
-                stopped.set()
-        if calls.count(key) == 1:
-            raise ValueError("one bad response")
-        recovered.set()
-
-    task = asyncio.create_task(periodic_by_node(
-        "test", lambda: {"slow": "slow", "peer": "peer"}, observe, 0.02))
-    try:
-        await asyncio.wait_for(pending.wait(), 1)
-        await asyncio.wait_for(recovered.wait(), 1)
-        assert calls.count("slow") == 1 and calls.count("peer") >= 2
-        assert not stopped.is_set()
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-    assert stopped.is_set() and task.cancelled()
-
-
-async def test_invalid_catalog_never_marks_peer_ready(tmp_path):
+@pytest.mark.parametrize("bad", [{"models":[None]}, {"bootId":123}, {"protocolVersion":True}])
+async def test_invalid_catalog_never_marks_peer_ready(tmp_path, bad):
     nodes = await node_pool(tmp_path)
     def handler(request):
-        return httpx.Response(200, json=dict(info(request.url.host), models=[None]))
+        return httpx.Response(200, json=dict(info(request.url.host), **bad))
     for node in nodes.config:
         nodes.clients[node] = httpx.AsyncClient(base_url="http://" + node, transport=httpx.MockTransport(handler))
     try:

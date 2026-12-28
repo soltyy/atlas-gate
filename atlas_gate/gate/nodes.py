@@ -315,7 +315,10 @@ class Nodes:
                 self._record_probe_failure(node_id, 'backend_mismatch', 'UnexpectedBackend',
                                            "Router использует другого поставщика. Проверьте ATLAS_BACKEND.")
                 return None
-            if info.get("protocolVersion") != 1 or not info.get("bootId"):
+            boot = info.get("bootId")
+            if (type(info.get("protocolVersion")) is not int or info["protocolVersion"] != 1
+                    or not isinstance(boot, str) or not boot.isascii() or not boot.isprintable()
+                    or not boot or boot.strip() != boot):
                 raise ValueError("identity/protocol mismatch")
             if type(info.get("capacity")) is not int or info["capacity"] < 0:
                 raise ValueError("invalid capacity")
@@ -329,7 +332,11 @@ class Nodes:
                 self.snapshots.pop(node_id, None)
                 self._probe_failures.pop(node_id, None)
                 return None
+            was = self.snapshots.get(node_id, {})
             self.snapshots[node_id] = dict(info, observed=time.monotonic())
+            if (getattr(self, "on_ready", None) and (node_id in self._probe_failures or
+                    (was and (was.get("bootId") != boot or (info.get("ready") and not was.get("ready")))))):
+                self.on_ready(node_id, boot)
             if (origin is not None and self._file_origins.get(node_id) is origin
                     and origin.boot == previous_boot and origin.boot != info["bootId"]):
                 # Supersede an old pin; new requests still authenticate the new

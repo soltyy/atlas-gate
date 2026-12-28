@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import time
 
-from .observations import periodic_by_node
 from urllib.parse import quote
 
-REFRESH_SECONDS = 30
+import logging
+
+log = logging.getLogger('atlas_gate')
 FRESH_SECONDS = 300
 
 
@@ -33,6 +34,9 @@ def positive(value):
 class ContextWindows:
     def __init__(self, state):
         self.state = state
+        self.requested = asyncio.Event()
+        self.pending = set()
+        self.refresh_after = {}
         state.store._exec("""CREATE TABLE IF NOT EXISTS router_context_windows (
             node_id TEXT NOT NULL, model TEXT NOT NULL, boot_id TEXT NOT NULL,
             effective INTEGER, full INTEGER, source TEXT NOT NULL,
@@ -156,7 +160,8 @@ class ContextWindows:
 
     def _groups(self):
         groups = {node.node_id: {} for node in self.state.nodes.config.values() if node.enabled}
-        rows = self.state.store._all("SELECT * FROM router_bindings WHERE status='ready' ORDER BY created DESC")
+        rows = self.state.store._all("""SELECT node_id, model, created, boot_id, local_id, id
+            FROM router_bindings WHERE status='ready' ORDER BY created DESC""")
         for row in rows:
             if row["node_id"] in groups:
                 groups[row["node_id"]].setdefault(row["model"], row)
@@ -170,6 +175,10 @@ class ContextWindows:
             try:
                 info = self.state.nodes.snapshots.get(binding['node_id'])
                 if not info or info['bootId'] != binding['boot_id']:
+                    return
+                current = self.state.store._one(WINDOW, (node_id, binding["model"]))
+                if (current and current["boot_id"] == info["bootId"] and current["source"] == "router-catalog"
+                        and current["effective"] and time.time() - current["observed"] < FRESH_SECONDS):
                     return
                 r = await asyncio.wait_for(self.state.nodes.request(binding['node_id'],'GET','/v1/sessions/'+quote(binding['local_id'],safe='')+'/context',expected_boot=binding['boot_id']),20)
                 if r.status_code == 200:
@@ -191,6 +200,48 @@ class ContextWindows:
     async def poll(self):
         await asyncio.gather(*(self._poll_node(group) for group in self._groups().values()))
 
+    def demand(self, node_id=None):
+        """Coalesce profile reads. No sustained timer or repeated scan of idle sessions."""
+        now = time.monotonic()
+        for key, node in self.state.nodes.config.items():
+            if node.enabled and (node_id is None or node_id == key):
+                if node_id is not None or self.refresh_after.get(key, 0) <= now:
+                    self.pending.add(key)
+        if self.pending:
+            self.requested.set()
+
     async def run(self):
         await self.state.ready.wait()
-        await periodic_by_node("context", self._groups, self._poll_node, REFRESH_SECONDS)
+        self.demand()
+        running = set()
+
+        async def sample(key, group):
+            try:
+                await self._poll_node(group)
+                # Revalidate on demand before the evidence expires, never on a keystroke.
+                self.refresh_after[key] = time.monotonic() + (FRESH_SECONDS * .75
+                    if key in self.state.nodes.snapshots else 5)
+            except Exception:
+                self.refresh_after[key] = time.monotonic() + 5
+                log.exception("Context refresh failed node=%s", key)
+            finally:
+                running.discard(key)
+                if self.pending - running:
+                    self.requested.set()
+
+        async with asyncio.TaskGroup() as tasks:
+            while True:
+                await self.requested.wait()
+                self.requested.clear()
+                wanted = self.pending - running
+                if not wanted:
+                    continue
+                self.pending -= wanted
+                try:
+                    groups = self._groups()
+                except Exception:
+                    log.exception("Context inventory failed")
+                    continue
+                for key in wanted & groups.keys():
+                    running.add(key)
+                    tasks.create_task(sample(key, groups[key]))

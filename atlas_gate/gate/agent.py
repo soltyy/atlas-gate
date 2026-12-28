@@ -442,6 +442,8 @@ def _start_watch(state, binding, turn, device):
         state.watchers.discard(done)
         state.turn_feeds.pop(key, None)
         feed.suspend()
+        if (observer := getattr(state, "observer", None)) is not None:
+            observer.watcher_ended(binding["node_id"], binding["id"], turn)
 
     task.add_done_callback(finished)
 
@@ -809,6 +811,9 @@ async def _execute_control(state, binding, op, raw):
     try:
         response = await state.nodes.request(binding["node_id"], "POST", op["path"],
                     content=raw, expected_boot=binding["boot_id"], request_id=op["id"])
+    except asyncio.CancelledError:
+        state.operations.unknown(op["id"])
+        raise
     except Exception:
         state.operations.unknown(op["id"])
     else:
@@ -1193,6 +1198,9 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
             response = await state.nodes.request(
                 binding["node_id"], op['method'], op["path"], content=raw, params=params,
                 expected_boot=op["boot_id"] or binding["boot_id"], request_id=op["id"], **extra)
+        except asyncio.CancelledError:
+            state.operations.unknown(op["id"])
+            raise
         except GateError as failed:
             if stop_owner:
                 state.operations.unknown(op['id'])
@@ -1798,8 +1806,18 @@ async def agent_delete(sid: str, request: Request, device: Device = Depends(requ
     if binding["status"] == "closed":
         return JSONResponse({"ok": True})
     response = await _delegate(request, device, sid, "DELETE", "")
-    if response.status_code < 400 or response.status_code == 404:
-        state.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (sid,))
+    # A proxy 404, redirect or malformed ACK cannot establish closure.
+    try:
+        ack = json.loads(response.body) if response.status_code == 200 else None
+    except (ValueError, RecursionError):
+        ack = None
+    if isinstance(ack, dict) and ack.get("ok") is True:
+        state.store._exec("""UPDATE router_bindings SET status='closed'
+            WHERE id=? AND node_id=? AND boot_id=? AND local_id=? AND device_id=? AND org=?""",
+            (sid, binding["node_id"], binding["boot_id"], binding["local_id"], device.device_id, device.org))
+    elif response.status_code == 404:
+        for group in state.routing.binding_groups(sid=sid).values():
+            await state.routing.sync_group(group)
     return response
 
 

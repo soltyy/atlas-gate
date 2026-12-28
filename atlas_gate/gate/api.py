@@ -79,50 +79,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     task = asyncio.create_task(first_reload(), name="atlas-gate-reload")
     state.context_task = asyncio.create_task(state.context_windows.run(), name="atlas-context-sync")
-    async def recover_commands():
-        from .agent import _start_watch
-        from .idle_files import reconcile_revocations
-        await state.ready.wait()
-        while True:
-            await state.routing.reconcile()
-            await state.operations.reconcile(state.nodes)
-            await reconcile_revocations(state)
-            rows = state.store._all("SELECT o.*, b.id binding_id FROM router_operations o JOIN router_bindings b ON b.id=o.session_id LEFT JOIN router_usage_receipts r ON r.session_id=o.session_id AND r.turn_id=o.turn_id WHERE o.state='complete' AND o.status<400 AND o.turn_id IS NOT NULL AND o.accounted=0 AND r.turn_id IS NULL")
-            from .state import Device
-            for row in rows:
-                binding = state.store._one("SELECT * FROM router_bindings WHERE id=?", (row["session_id"],))
-                dev = state.store.device(row["device_id"])
-                if not binding or not dev:
-                    continue
-                device = Device(dev["device_id"], dev["org"], dev["user_id"], dev["user_email"], dev["user_name"], dev)
-                _start_watch(state, binding, row["turn_id"], device)
-            await asyncio.sleep(2)
 
-    async def scan(group):
-        try:
-            await state.routing.sync_group(group)
-        except Exception:
-            log.exception("binding synchronization failed")
-
-    async def synchronize():
-        await state.ready.wait()
-        # One outstanding scan per node. A slow scan never delays the next
-        # cycle on a healthy node or startup of command/usage reconciliation.
-        pending = {}
-        async with asyncio.TaskGroup() as tasks:
-            while True:
-                pending = {key: task for key, task in pending.items() if not task.done()}
-                for node_id, group in state.routing.binding_groups().items():
-                    if node_id not in pending:
-                        pending[node_id] = tasks.create_task(scan(group))
-                await asyncio.sleep(30)
-
-    async def recovery():
-        async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(synchronize(), name="atlas-gate-binding-sync")
-            tasks.create_task(recover_commands(), name="atlas-gate-command-recovery")
-
-    recovery_task = asyncio.create_task(recovery(), name="atlas-gate-recovery")
+    from .observations import Recovery
+    state.observer = Recovery(state)
+    recovery_task = asyncio.create_task(state.observer.run(), name="atlas-gate-recovery")
     state.recovery_task = recovery_task
     log.info("гейт включён: БД %s, ключ подписи kid %s…, ключи провайдеров %s", state.settings.ATLAS_GATE_DB,
              state.key.kid[:12], state.settings.ATLAS_GATE_KEYS_FILE)
@@ -434,6 +394,7 @@ async def settings(request: Request, device: Device = Depends(require_device)):
     org = org_of(state, device)
     if org.archived:
         raise GateError(403, 'org_archived', 'организация в архиве — настройки недоступны')
+    state.context_windows.demand()
     state.publish_models_if_changed()
     row = state.store.profile(device.org)
     if row is None:
@@ -446,6 +407,7 @@ async def settings(request: Request, device: Device = Depends(require_device)):
 async def profile(request: Request, device: Device = Depends(require_device)) -> Any:
     state = await ready_gate(request)
     org_of(state, device)
+    state.context_windows.demand()
     state.publish_models_if_changed()
     row = state.store.profile(device.org)
     if row is None:

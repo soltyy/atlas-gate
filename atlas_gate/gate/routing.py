@@ -289,6 +289,8 @@ class Routing:
                                                 reconciling=True)
         finally:
             self.active_creations.discard(sid)
+            if (observer := getattr(self.store, "observer", None)) is not None:
+                observer.creation_ended(node_id, sid)
 
     async def check_resume(self, resume):
         if not resume or not resume.get('local_id'):
@@ -516,6 +518,8 @@ class Routing:
             self.reject_creation(sid, response.status_code, response.content)
             return response.status_code, response.content
         try:
+            if not 200 <= response.status_code < 300:
+                raise ValueError('unexpected create status')
             created = response.json()
             if not isinstance(created, dict):
                 raise ValueError('invalid session acknowledgement')
@@ -545,48 +549,59 @@ class Routing:
         # Старые rejected без ответа сверяются только по явному повтору ключа.
         # Не опрашиваем их бесконечно фоновым циклом после истечения receipt.
         if binding_id is None:
-            bindings = self.store._all("SELECT * FROM router_bindings WHERE status IN ('creating','unknown') AND request_key IS NOT NULL")
+            for group in self.creation_groups().values():
+                await self.observe_creations(group)
         else:
             bindings = self.store._all("SELECT * FROM router_bindings WHERE id=? AND status IN ('creating','unknown','rejected') AND request_key IS NOT NULL", (binding_id,))
+            return await self.observe_creations(bindings, binding_id)
+
+    def creation_groups(self):
+        groups = {}
+        for row in self.store._all("SELECT * FROM router_bindings WHERE status IN ('creating','unknown') AND request_key IS NOT NULL"):
+            groups.setdefault(row["node_id"], []).append(row)
+        return groups
+
+    async def observe_creations(self, bindings, binding_id=None):
         for binding in bindings:
             try:
-                response = await self.nodes.request(binding["node_id"], "GET", "/v1/commands/create:" + binding["request_key"])
-                if (binding_id and response.status_code == 404
-                        and isinstance(missing := response.json(), dict)
-                        and missing.get('detail') == 'command_not_found'):
-                    return True
-                if response.status_code != 200:
-                    continue
-                command = response.json()
-                # Legacy journals can omit the key but never contradict it.
-                rid = "create:" + binding["request_key"]
-                if (not isinstance(command, dict) or command.get("state") != "complete"
-                        or command.get("requestId", rid) != rid or type(command.get("status")) is not int):
-                    continue
-                if 400 <= command["status"] <= 599:
-                    if command.get("response") is None:
-                        continue  # исход/тело не восстанавливаются догадкой
-                    self.reject_creation(binding["id"], command["status"],
-                                         json.dumps(command["response"], ensure_ascii=False).encode())
-                    continue
-                created = command.get("response")
-                if not 200 <= command["status"] < 300 or not isinstance(created, dict):
-                    continue
-                confirm(json.loads(binding.get('reasoning_snapshot') or '{}'), created)
-                self.recovery_ack(binding, created)
-                requested = SdkTools.model_validate(json.loads(binding['sdk_tools'] or '{}'))
-                if enabled(requested) and created.get('sdkTools') != requested.model_dump():
-                    continue
-                local = created["id"]
-                if not isinstance(local, str) or not local:
-                    continue
-                created = dict(created, id=binding["id"])
-                await confirm_creation(self.nodes, created, dict(binding, local_id=local))
-                if isinstance(created.get('questionAnswers'), dict) and created['questionAnswers'].get('supported') is True:
-                    from .question_answers import negotiate as negotiate_questions
-                    created['questionAnswers'] = await negotiate_questions(self.nodes, dict(binding, local_id=local))
-                self.accept_creation(binding['id'], local, created)
-            except (GateError, ValueError, KeyError, TypeError, RecursionError):
+                async with asyncio.timeout(70):
+                    response = await self.nodes.request(binding["node_id"], "GET", "/v1/commands/create:" + binding["request_key"])
+                    if (binding_id and response.status_code == 404
+                            and isinstance(missing := response.json(), dict)
+                            and missing.get('detail') == 'command_not_found'):
+                        return True
+                    if response.status_code != 200:
+                        continue
+                    command = response.json()
+                    # Legacy journals can omit the key but never contradict it.
+                    rid = "create:" + binding["request_key"]
+                    if (not isinstance(command, dict) or command.get("state") != "complete"
+                            or command.get("requestId", rid) != rid or type(command.get("status")) is not int):
+                        continue
+                    if 400 <= command["status"] <= 599:
+                        if command.get("response") is None:
+                            continue  # исход/тело не восстанавливаются догадкой
+                        self.reject_creation(binding["id"], command["status"],
+                                             json.dumps(command["response"], ensure_ascii=False).encode())
+                        continue
+                    created = command.get("response")
+                    if not 200 <= command["status"] < 300 or not isinstance(created, dict):
+                        continue
+                    confirm(json.loads(binding.get('reasoning_snapshot') or '{}'), created)
+                    self.recovery_ack(binding, created)
+                    requested = SdkTools.model_validate(json.loads(binding['sdk_tools'] or '{}'))
+                    if enabled(requested) and created.get('sdkTools') != requested.model_dump():
+                        continue
+                    local = created["id"]
+                    if not isinstance(local, str) or not local:
+                        continue
+                    created = dict(created, id=binding["id"])
+                    await confirm_creation(self.nodes, created, dict(binding, local_id=local))
+                    if isinstance(created.get('questionAnswers'), dict) and created['questionAnswers'].get('supported') is True:
+                        from .question_answers import negotiate as negotiate_questions
+                        created['questionAnswers'] = await negotiate_questions(self.nodes, dict(binding, local_id=local))
+                    self.accept_creation(binding['id'], local, created)
+            except (GateError, ValueError, KeyError, TypeError, RecursionError, TimeoutError):
                 continue
 
     async def recover_boot(self, binding, *, file_read=None):
@@ -619,12 +634,15 @@ class Routing:
             raise GateError(409, 'router_identity_mismatch', 'Привязка сессии изменилась во время сверки')
         return dict(binding, boot_id=info["bootId"], sdk_id=binding['sdk_id'] or saved.get('sdkSessionId'))
 
-    def binding_groups(self, device_id=None):
+    def binding_groups(self, device_id=None, *, sid=None):
         if not hasattr(self.nodes, "probe"):
             return {}
         sql = """SELECT b.*,d.revoked_at FROM router_bindings b JOIN devices d USING(device_id)
                  WHERE b.org=d.org AND b.status IN ('ready','closing')"""
-        rows = self.store._all(sql + (" AND b.device_id=?" if device_id else ""), (device_id,) if device_id else ())
+        if sid is not None:
+            rows = self.store._all(sql + " AND b.id=?", (sid,))
+        else:
+            rows = self.store._all(sql + (" AND b.device_id=?" if device_id else ""), (device_id,) if device_id else ())
         # One sequential scan per node. A slow peer cannot block its neighbours,
         # and a large archive does not create one network task per conversation.
         groups = {}
@@ -681,7 +699,7 @@ class Routing:
                 return await self._sync_binding(binding)
         except GateError:
             return False
-        except (TimeoutError, ValueError, RecursionError) as failed:
+        except (TimeoutError, ValueError, TypeError, RecursionError) as failed:
             log.warning("Binding observation failed node=%s cause=%s", binding['node_id'], type(failed).__name__)
             return False
         finally:
@@ -713,8 +731,9 @@ class Routing:
             if node.transport != 'direct' or response.json() != missing:
                 return False
             proof = await nodes.request(node_id, 'GET', path + '/reasoning', expected_boot=boot)
-            return (proof.status_code == 404 and proof.json() == missing and owner()
-                    and self._close_confirmed(binding))
+            if proof.status_code == 404 and proof.json() == missing and owner():
+                self._close_confirmed(binding)
+            return False  # absence is not an acknowledgement of a remote DELETE
         if response.status_code != 200:
             return False
         saved = response.json()
@@ -736,7 +755,8 @@ class Routing:
                     'sessionRecovery' in saved and (not isinstance(recovery, dict) or recovery.get('busy') is not False
                                                     or recovery.get('pendingTurnId') is not None)):
                 return False
-            return self._close_confirmed(binding)
+            self._close_confirmed(binding)
+            return False  # the journal can close before the SDK actually stops
         if native and boot == binding['boot_id']:
             self.confirm_native(binding, native)
         if binding['status'] != 'closing' and binding['revoked_at'] is None:
