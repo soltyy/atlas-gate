@@ -2,9 +2,11 @@
 from __future__ import annotations
 import asyncio
 import json
+import logging
 import time
 import uuid
 import hashlib
+from urllib.parse import quote
 from .create_trace import trace_binding
 from .child_reports import check_grant, history_grant
 from .errors import GateError
@@ -13,6 +15,8 @@ from .reasoning import select_request, validate_node, confirm
 from .node_channel import ChannelClient
 from .steering import confirm_creation, interactive_node
 from ..reasoning import ReasoningError, concrete
+
+log = logging.getLogger('atlas_gate')
 
 DDL = """
 CREATE TABLE IF NOT EXISTS router_bindings (
@@ -34,6 +38,7 @@ class Routing:
         self.store, self.nodes = store, nodes
         self.lock = asyncio.Lock()
         self.active_creations = set()
+        self._syncing = set()
         with store._lock:
             store._db.executescript(DDL)
             columns = {r[1] for r in store._db.execute("PRAGMA table_info(router_bindings)")}
@@ -607,45 +612,138 @@ class Routing:
             raise GateError(409, 'router_identity_mismatch', 'Привязка сессии изменилась во время сверки')
         return dict(binding, boot_id=info["bootId"], sdk_id=binding['sdk_id'] or saved.get('sdkSessionId'))
 
-    async def sync_bindings(self, device_id=None):
-        # Проверять journal metadata, а не пустой memory registry после reboot.
+    def binding_groups(self, device_id=None):
         if not hasattr(self.nodes, "probe"):
-            return
-        sql = "SELECT b.*,d.revoked_at FROM router_bindings b JOIN devices d USING(device_id) WHERE b.status IN ('ready','closing')"
+            return {}
+        sql = """SELECT b.*,d.revoked_at FROM router_bindings b JOIN devices d USING(device_id)
+                 WHERE b.org=d.org AND b.status IN ('ready','closing')"""
         rows = self.store._all(sql + (" AND b.device_id=?" if device_id else ""), (device_id,) if device_id else ())
+        # One sequential scan per node. A slow peer cannot block its neighbours,
+        # and a large archive does not create one network task per conversation.
+        groups = {}
         for binding in rows:
+            groups.setdefault(binding['node_id'], []).append(binding)
+
+        return groups
+
+    async def sync_group(self, group):
+        for binding in group:
+            await self.sync_binding(binding)
+
+    async def sync_bindings(self, device_id=None):
+        async with asyncio.TaskGroup() as tasks:
+            for group in self.binding_groups(device_id).values():
+                tasks.create_task(self.sync_group(group))
+
+    def _same_binding(self, db, binding):
+        current = db.execute("""SELECT b.*,d.revoked_at FROM router_bindings b JOIN devices d USING(device_id)
+                                WHERE b.id=? AND b.org=d.org""", (binding['id'],)).fetchone()
+        return current is not None and all(current[k] == binding[k] for k in (
+            'status', 'device_id', 'org', 'route', 'model', 'node_id', 'boot_id', 'local_id',
+            'sdk_id', 'sdk_alias', 'resume_sdk_id', 'idle_file_revoke', 'revoked_at'))
+
+    def _close_confirmed(self, binding):
+        # A late response cannot close a superseding binding. Release reservation
+        # and close the transport atomically. Never synthesize a receipt or usage.
+        with self.store._lock:
+            db = self.store._db
+            db.execute("BEGIN IMMEDIATE")
             try:
-                response = await self.nodes.request(binding["node_id"], "GET", "/v1/sessions/" + binding["local_id"] + "/reconcile")
-                if response.status_code == 404:
-                    self.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (binding["id"],))
-                    self.store._exec("UPDATE router_operations SET finished=1 WHERE session_id=?", (binding["id"],))
-                    continue
-                if response.status_code != 200:
-                    continue
-                saved = response.json()
-                if saved.get("id") != binding["local_id"] or saved.get("nodeId") != binding["node_id"]:
-                    continue
-                if binding["sdk_id"] and binding["sdk_id"] != saved.get("sdkSessionId"):
-                    continue
-                if saved.get("closed"):
-                    self.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (binding["id"],))
-                    self.store._exec("UPDATE router_operations SET finished=1 WHERE session_id=?", (binding["id"],))
-                    continue
-                if saved.get("sdkSessionId"):
-                    from .input_recovery import validate
-                    validate(saved.get('inputRecovery'), binding['local_id'], saved['sdkSessionId'])
-                    if saved.get("bootId") == binding["boot_id"]:
-                        self.confirm_native(binding, saved["sdkSessionId"])
-                if binding["status"] == "closing" or binding["revoked_at"] is not None:
-                    current = self.store._one("SELECT idle_file_revoke FROM router_bindings WHERE id=?", (binding["id"],))
-                    if current and json.loads(current["idle_file_revoke"] or "{}").get("required"):
-                        continue  # The pinned withdrawal worker owns this DELETE, including its boot and key.
-                    closed = await self.nodes.request(binding["node_id"], "DELETE", "/v1/sessions/" + binding["local_id"], expected_boot=saved["bootId"], request_id="revoke:" + binding["device_id"] + ":" + binding["id"])
-                    if closed.status_code < 400 or closed.status_code == 404:
-                        self.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (binding["id"],))
-                        self.store._exec("UPDATE router_operations SET finished=1 WHERE session_id=?", (binding["id"],))
-            except GateError:
-                continue
+                same = self._same_binding(db, binding)
+                if same:
+                    db.execute("UPDATE router_bindings SET status='closed' WHERE id=?", (binding['id'],))
+                    db.execute("UPDATE router_operations SET finished=1 WHERE session_id=?", (binding['id'],))
+                db.execute("COMMIT")
+                return same
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    async def sync_binding(self, binding):
+        # Bound observation only. Cancellation, timeout or malformed evidence
+        # never authorizes a close. A later pass reads the source again.
+        sid = binding['id']
+        if sid in self._syncing:
+            return False
+        with self.store._lock:
+            if not self._same_binding(self.store._db, binding):
+                return False
+        self._syncing.add(sid)
+        try:
+            async with asyncio.timeout(70):
+                return await self._sync_binding(binding)
+        except GateError:
+            return False
+        except (TimeoutError, ValueError, RecursionError) as failed:
+            log.warning("Binding observation failed node=%s cause=%s", binding['node_id'], type(failed).__name__)
+            return False
+        finally:
+            self._syncing.discard(sid)
+
+    async def _sync_binding(self, binding):
+        from .input_recovery import validate
+        node_id, local = binding['node_id'], binding['local_id']
+        nodes = self.nodes
+        node = nodes.config.get(node_id)
+        if not node or not local or local in ('.', '..'):
+            return False
+        path = '/v1/sessions/' + quote(local, safe='')
+        response = await nodes.request(node_id, 'GET', path + '/reconcile')
+        boot = nodes.snapshots.get(node_id, {}).get('bootId')
+
+        def owner():
+            return (nodes is self.nodes and nodes.config.get(node_id) is node and node.enabled
+                    and isinstance(boot, str) and bool(boot.strip())
+                    and nodes.snapshots.get(node_id, {}).get('bootId') == boot and not nodes.revoked(node_id))
+
+        if not owner():
+            return False
+        if response.status_code == 404:
+            # /reconcile checks the node but not the boot. On direct Router
+            # /reasoning checks both and looks in registry AND journal including
+            # closed entries, without starting an SDK. Generic 404s prove nothing.
+            missing = {'detail': 'session_not_found'}
+            if node.transport != 'direct' or response.json() != missing:
+                return False
+            proof = await nodes.request(node_id, 'GET', path + '/reasoning', expected_boot=boot)
+            return (proof.status_code == 404 and proof.json() == missing and owner()
+                    and self._close_confirmed(binding))
+        if response.status_code != 200:
+            return False
+        saved = response.json()
+        if (not isinstance(saved, dict) or saved.get('id') != local or saved.get('nodeId') != node_id
+                or saved.get('bootId') != boot or type(saved.get('closed')) is not bool):
+            raise ValueError('invalid binding metadata')
+        native = saved.get('sdkSessionId')
+        if (native is not None and (not isinstance(native, str) or not native.strip())
+                or binding['sdk_id'] and binding['sdk_id'] != native):
+            raise ValueError('unconfirmed SDK identity')
+        if binding['resume_sdk_id'] and binding['resume_sdk_id'] != native:
+            created = json.loads(binding['response'] or '{}')
+            if not isinstance(created, dict) or created.get('resumed') is True:
+                return False
+        validate(saved.get('inputRecovery'), local, native)
+        if saved['closed']:
+            recovery = saved.get('sessionRecovery')
+            if (saved.get('recoverable', False) is not False or
+                    'sessionRecovery' in saved and (not isinstance(recovery, dict) or recovery.get('busy') is not False
+                                                    or recovery.get('pendingTurnId') is not None)):
+                return False
+            return self._close_confirmed(binding)
+        if native and boot == binding['boot_id']:
+            self.confirm_native(binding, native)
+        if binding['status'] != 'closing' and binding['revoked_at'] is None:
+            return False
+        withdrawal = json.loads(binding['idle_file_revoke'] or '{}')
+        if not isinstance(withdrawal, dict) or withdrawal.get('required'):
+            return False  # The pinned withdrawal worker owns this DELETE.
+        with self.store._lock:
+            if not self._same_binding(self.store._db, binding):
+                return False
+        reply = await nodes.request(node_id, 'DELETE', path, expected_boot=boot,
+                                    request_id='revoke:' + binding['device_id'] + ':' + binding['id'])
+        ack = reply.json() if reply.status_code == 200 else None
+        return isinstance(ack, dict) and ack.get('ok') is True and owner() and self._close_confirmed(binding)
 
     def confirm_native(self, binding, native):
         """A session event may confirm a first ID, never replace a newer owner."""

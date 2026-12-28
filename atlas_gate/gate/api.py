@@ -79,18 +79,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     task = asyncio.create_task(first_reload(), name="atlas-gate-reload")
     state.context_task = asyncio.create_task(state.context_windows.run(), name="atlas-context-sync")
-    async def recovery():
+    async def recover_commands():
         from .agent import _start_watch
         from .idle_files import reconcile_revocations
         await state.ready.wait()
-        synchronized = 0
         while True:
             await state.routing.reconcile()
             await state.operations.reconcile(state.nodes)
             await reconcile_revocations(state)
-            if time.monotonic() - synchronized > 30:
-                await state.routing.sync_bindings()
-                synchronized = time.monotonic()
             rows = state.store._all("SELECT o.*, b.id binding_id FROM router_operations o JOIN router_bindings b ON b.id=o.session_id LEFT JOIN router_usage_receipts r ON r.session_id=o.session_id AND r.turn_id=o.turn_id WHERE o.state='complete' AND o.status<400 AND o.turn_id IS NOT NULL AND o.accounted=0 AND r.turn_id IS NULL")
             from .state import Device
             for row in rows:
@@ -101,6 +97,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 device = Device(dev["device_id"], dev["org"], dev["user_id"], dev["user_email"], dev["user_name"], dev)
                 _start_watch(state, binding, row["turn_id"], device)
             await asyncio.sleep(2)
+
+    async def scan(group):
+        try:
+            await state.routing.sync_group(group)
+        except Exception:
+            log.exception("binding synchronization failed")
+
+    async def synchronize():
+        await state.ready.wait()
+        # One outstanding scan per node. A slow scan never delays the next
+        # cycle on a healthy node or startup of command/usage reconciliation.
+        pending = {}
+        async with asyncio.TaskGroup() as tasks:
+            while True:
+                pending = {key: task for key, task in pending.items() if not task.done()}
+                for node_id, group in state.routing.binding_groups().items():
+                    if node_id not in pending:
+                        pending[node_id] = tasks.create_task(scan(group))
+                await asyncio.sleep(30)
+
+    async def recovery():
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(synchronize(), name="atlas-gate-binding-sync")
+            tasks.create_task(recover_commands(), name="atlas-gate-command-recovery")
+
     recovery_task = asyncio.create_task(recovery(), name="atlas-gate-recovery")
     state.recovery_task = recovery_task
     log.info("гейт включён: БД %s, ключ подписи kid %s…, ключи провайдеров %s", state.settings.ATLAS_GATE_DB,
@@ -356,7 +377,6 @@ async def revoke_device(state: GateState, device_id: str) -> dict[str, Any]:
     if dev is None:
         raise GateError(404, "not_found", "устройство не найдено")
     closed = 0
-    from urllib.parse import quote
     from . import idle_files
     bindings = idle_files.revoke_device(state.store, device_id)
     for binding in bindings:
@@ -372,15 +392,13 @@ async def revoke_device(state: GateState, device_id: str) -> dict[str, Any]:
             continue
         if binding['status'] == 'closed':
             continue
-        state.store._exec("UPDATE router_bindings SET status='closing' WHERE id=?", (binding["id"],))
-        try:
-            binding = await state.routing.recover_boot(binding)
-            response = await state.nodes.request(binding["node_id"], "DELETE", "/v1/sessions/" + quote(binding["local_id"], safe=""), expected_boot=binding["boot_id"], request_id="revoke:" + device_id + ":" + binding["id"])
-            if response.status_code < 400 or response.status_code == 404:
-                state.store._exec("UPDATE router_bindings SET status='closed' WHERE id=?", (binding["id"],))
+        changed = state.store._exec("""UPDATE router_bindings SET status='closing'
+            WHERE id=? AND device_id=? AND status IN ('ready','closing')""", (binding['id'], device_id))
+        if changed:
+            current = state.store._one("""SELECT b.*,d.revoked_at FROM router_bindings b JOIN devices d USING(device_id)
+                WHERE b.id=? AND b.org=d.org AND d.revoked_at IS NOT NULL""", (binding['id'],))
+            if current and await state.routing.sync_binding(current):
                 closed += 1
-        except GateError:
-            log.warning("отзыв устройства: закрытие беседы %s требует сверки", binding["id"])
     log.info("устройство %s отозвано: агентных сессий закрыто %d", device_id, closed)
     return {"ok": True, "device_id": device_id, "agent_sessions_closed": closed}
 
