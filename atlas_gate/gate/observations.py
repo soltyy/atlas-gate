@@ -123,11 +123,21 @@ class Recovery:
             self.pending.pop(lane, None)
 
     def redispatched(self, node, rid):
-        if self.started:
-            timer = self.retry.pop(("receipt", node, rid), None)
-            if timer:
-                timer.cancel()
-            self._later("receipt", node, rid, 0)
+        self.rearm("receipt", node, rid)
+
+    def rearm(self, kind, node, key):
+        """A new authorized attempt has lost its response. Read only its receipt."""
+        if not self.started:
+            return
+        timer = self.retry.pop((kind, node, key), None)
+        if timer:
+            timer.cancel()
+        queued = self.pending.get((kind, node), {})
+        if key in queued:
+            # The previous budget may already be exhausted behind another key.
+            queued[key] = 0
+        else:
+            self._later(kind, node, key, 0)
 
     def creation_ended(self, node, sid):
         if self.started and self.state.store._one(
@@ -152,8 +162,8 @@ class Recovery:
         if self.started:
             self.signal("discovery", node, boot)
             contexts = getattr(self.state, "context_windows", None)
-            if hasattr(contexts, "demand"):
-                contexts.demand(node)
+            if hasattr(contexts, "invalidate"):
+                contexts.invalidate(node)
 
     def _inventory(self, only=None):
         from .idle_files import withdrawals

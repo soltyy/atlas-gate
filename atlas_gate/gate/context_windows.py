@@ -210,6 +210,12 @@ class ContextWindows:
             self.state.project_contexts()
         self.demand()
 
+    def invalidate(self, node_id):
+        # A file read or a probe can discover a new boot. Discard old evidence
+        # before the next profile read without issuing a second probe here.
+        self.valid_until = 0
+        self.refresh_after.pop(node_id, None)
+
     def demand(self, node_id=None):
         """Coalesce profile reads. No sustained timer or repeated scan of idle sessions."""
         now = time.monotonic()

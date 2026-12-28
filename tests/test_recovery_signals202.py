@@ -237,13 +237,15 @@ async def test_recovered_delete_projects_only_matching_owner(pair, boot, ack, cl
     assert not pair.calls
 
 
-async def test_new_dispatch_that_loses_ack_rearms_only_original_receipt(pair):
+@pytest.mark.parametrize("queued", [False, True])
+async def test_new_dispatch_that_loses_ack_rearms_only_original_receipt(pair, queued, monkeypatch):
     from atlas_gate.gate.errors import GateError
     pair.store._exec("UPDATE router_operations SET state='complete',status=409")
     pair.store._exec("""UPDATE router_operations SET method='DELETE', turn_id=NULL,
                      boot_id='boot-codex',path='/v1/sessions/local' WHERE id='codex'""")
     accepted = []
     reads = []
+    lost_first_read = []
 
     async def lost(request, doc):
         if request.url.path == "/v1/node/identity":
@@ -256,6 +258,9 @@ async def test_new_dispatch_that_loses_ack_rearms_only_original_receipt(pair):
         if not accepted:
             return httpx.Response(404, json={"detail":"command_not_found"}, headers={
                 "X-Atlas-Journal-Read": "1", "X-Atlas-Node": "codex", "X-Atlas-Boot": "boot-codex"})
+        if queued and not lost_first_read:
+            lost_first_read.append(True)
+            raise httpx.ReadError("lost first receipt read")
         return httpx.Response(200, json=dict(state="complete", requestId="codex", status=200, response={"ok":True}))
 
     pair.fault = lost
@@ -265,11 +270,26 @@ async def test_new_dispatch_that_loses_ack_rearms_only_original_receipt(pair):
         await until(lambda: not observer.workers)
         pair.store._exec("UPDATE router_operations SET state='unknown' WHERE id='codex'")
         await until(lambda: len(reads) == 2 and not observer.retry and not observer.workers)
+        release = asyncio.Event()
+        if queued:
+            process = observer._process
+
+            async def block_neighbor(kind, node, key):
+                if key == "busy":
+                    await release.wait()
+                    return False
+                return await process(kind, node, key)
+
+            monkeypatch.setattr(observer, "_process", block_neighbor)
+            observer.signal("receipt", "codex", "busy")
+            observer.signal("receipt", "codex", "codex", len(observer.delays))
+            await until(lambda: ("receipt", "codex", "busy") in observer.active)
         op = pair.store._one("SELECT * FROM router_operations WHERE id='codex'")
         binding = pair.store._one("SELECT * FROM router_bindings WHERE id='codex'")
         with pytest.raises(GateError):
             await agent._deliver_operation(pair, binding, op, False, b'{}', {})
         assert accepted == ['codex']
+        release.set()
         await until(lambda: pair.store._one("SELECT state FROM router_operations WHERE id='codex'")['state'] == "complete")
-        assert accepted == ['codex'] and len(reads) == 4
+        assert accepted == ['codex'] and len(reads) == 4 + int(queued)
         assert pair.store._one("SELECT status FROM router_bindings WHERE id='codex'")['status'] == "closed"

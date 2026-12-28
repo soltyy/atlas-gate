@@ -9,7 +9,7 @@ import hashlib
 from urllib.parse import quote
 from .create_trace import trace_binding
 from .child_reports import check_grant, history_grant
-from .errors import GateError
+from .errors import GateError, GateFreshNodeError
 from ..sdk_tools import SdkTools, supports, enabled, defaults, permitted
 from .reasoning import select_request, validate_node, confirm
 from .node_channel import ChannelClient
@@ -289,12 +289,22 @@ class Routing:
                 # Legacy Gate kept the immutable client hash and pinned selection,
                 # but not the wire digest. Only the direct, identified history is reconstructible.
                 raise self.creation_pending()
-            return await self.dispatch_creation(sid, node_id, boot_id, key, body, reasoning, old['recovery_source'],
-                                                reconciling=True)
+            try:
+                return await self.dispatch_creation(sid, node_id, boot_id, key, body, reasoning,
+                                                    old['recovery_source'], reconciling=True)
+            except (GateError, asyncio.CancelledError) as failed:
+                # This dispatch can lose its own ACK without changing 'unknown'.
+                # An earlier GET or a proven local POST refusal is not new delivery.
+                refused = isinstance(failed, GateFreshNodeError) and (
+                    failed.node_id, failed.method, failed.path) == (node_id, "POST", "/v1/sessions")
+                observer = getattr(self.store, "observer", None)
+                if not refused and observer is not None and self.store._one(
+                        "SELECT 1 FROM router_bindings WHERE id=? AND node_id=? AND status IN ('creating','unknown')",
+                        (sid, node_id)):
+                    observer.rearm("creation", node_id, sid)
+                raise
         finally:
             self.active_creations.discard(sid)
-            if (observer := getattr(self.store, "observer", None)) is not None:
-                observer.creation_ended(node_id, sid)
 
     async def check_resume(self, resume):
         if not resume or not resume.get('local_id'):
