@@ -72,12 +72,17 @@ async def test_dead_transport_checkpoint(network, monkeypatch, reason, fault):
 
     initial = operation()
     detail = {"detail": f"сессия {local} не найдена: умерла — {reason or ' '}"}
-    if "promptAdmission" in denied.json():
+    # Gate intentionally projects a public error without the internal Router
+    # evidence. Check both durable copies against the actual node contract.
+    assert "promptAdmission" not in denied.json()
+    node_info = await state.nodes.probe(node)
+    if "closed_prompt_rejection_v1" in node_info["capabilities"]:
         detail["promptAdmission"] = {"version": 1, "code": "dead_transport_before_admission",
                                      "outcome": "not_sent", "sessionId": local, "turnId": tid}
     assert initial["status"] == 404 and initial["state"] == "complete"
     assert json.loads(initial["response"]) == detail
     assert journal.command(rid)["status"] == 404
+    assert json.loads(journal.command(rid)["body"]) == detail
     assert journal.turn(local, tid) is None
     quota = accounting()
     probe = state.nodes.probe
