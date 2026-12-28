@@ -886,9 +886,16 @@ async def _read_command_receipt(sid, command_id, request, device, *, request_key
         if (request.headers.get(CONTRACT_HEADER) != '1' or not expected or
                 request.headers.get(TARGET_HEADER) != expected):
             raise GateError(409, 'steer_contract_mismatch', 'Сверка требует исходные заголовки intent', state='unknown')
-    if request_key and state.operations.closed_prompt_candidate(op, binding):
+    if op["status"] == 404 and op["path"].endswith("/prompt"):
+        sealed = state.store._one("SELECT response FROM router_admission_fences WHERE id=? AND device_id=? "
+                                  "AND org=? AND session_id=? AND turn_id=? AND body_sha256=?",
+                                  (command_id, device.device_id, device.org, sid, op["turn_id"], op["body_sha256"]))
+        if sealed:
+            return _admission_negative(json.loads(sealed["response"]))
+    if request_key and (state.operations.closed_prompt_candidate(op, binding)
+                        or state.operations.rejection_candidate(op, binding)):
         proof, current = await _resolve_closed_prompt(
-            state, device, binding, request_key, op["turn_id"], op["body_sha256"])
+            state, device, binding, request_key, op["turn_id"], op["body_sha256"], request)
         if proof["outcome"] == "not_sent":
             return _admission_negative(proof)
     else:
@@ -933,6 +940,23 @@ async def _closed_prompt_absent(state, binding, op):
     return await _closed_prompt_proof(state, binding, op, rejection=None)
 
 
+def _pre_admission_rejection(info, binding, op, response):
+    """Only decode the source's admission decision. No inference from the SDK failure reason."""
+    if not isinstance(response, dict):
+        return False
+    if "closed_prompt_rejection_v1" in info.get("capabilities", []):
+        proof = response.get("promptAdmission")
+        return (isinstance(proof, dict) and type(proof.get("version")) is int
+                and proof == {"version": 1, "code": "dead_transport_before_admission",
+                              "outcome": "not_sent", "sessionId": binding["local_id"], "turnId": op["turn_id"]})
+    # Only these audited legacy builds used this envelope exclusively before
+    # begin_turn. Do not downgrade malformed or unadvertised structured proofs.
+    prefix = f"сессия {binding['local_id']} не найдена: умерла — "
+    detail = response.get("detail")
+    return (info.get("routerVersion") in ("0.8.58", "0.8.59") and set(response) == {"detail"}
+            and isinstance(detail, str) and detail.startswith(prefix) and bool(detail[len(prefix):].strip()))
+
+
 async def _closed_prompt_proof(state, binding, op, *, rejection):
     """Match the command and closed journal on the same Router generation."""
     node, boot = op["node_id"], op["boot_id"]
@@ -962,12 +986,13 @@ async def _closed_prompt_proof(state, binding, op, *, rejection):
                 return False
         else:
             from .receipts import completed_response
-            if (info.get("routerVersion") != "0.8.58" or info.get("nodeId") != node
+            if (not _pre_admission_rejection(info, binding, op, rejection) or info.get("nodeId") != node
                     or "closed_prompt_absence_v1" not in info.get("capabilities", [])
                     or command.status_code != 200 or type(lifecycle.get("version")) is not int):
                 return False
             receipt = completed_response(command.json(), op["id"], require_id=True)
-            if receipt is None or receipt.status_code != 404 or receipt.json() != rejection:
+            if (receipt is None or receipt.status_code != 404 or receipt.json() != rejection
+                    or not _pre_admission_rejection(info, binding, op, receipt.json())):
                 return False
         checks = (
             (turn + "/receipt", None, "receipt_not_found"),
@@ -980,21 +1005,35 @@ async def _closed_prompt_proof(state, binding, op, *, rejection):
         latest = await state.nodes.probe(node)
         return bool(latest and latest.get("bootId") == boot and not state.nodes.revoked(node)
                     and (rejection is None or (latest.get("nodeId") == node
-                                               and latest.get("routerVersion") == "0.8.58")))
+                                               and latest.get("routerVersion") == info.get("routerVersion")
+                                               and _pre_admission_rejection(latest, binding, op, rejection)
+                                               and {"closed_prompt_absence_v1", "durable_commands", "durable_events"}
+                                               .issubset(latest.get("capabilities", [])))))
     except (GateError, ValueError, TypeError, AttributeError):
         return False
 
 
-async def _resolve_closed_prompt(state, device, binding, key, turn_id, digest):
+async def _resolve_closed_prompt(state, device, binding, key, turn_id, digest, request):
     rid = state.operations.key(device, key)
     async with state.operations.delivery_lock(rid):
         proof = state.operations.resolve_prompt(device, binding, key, turn_id, digest)
         op = state.store._one("SELECT * FROM router_operations WHERE id=?", (rid,))
-        if proof["outcome"] == "not_sent" or not op or not state.operations.closed_prompt_candidate(op, binding):
+        if proof["outcome"] == "not_sent" or not op:
             return proof, op
-        current = await _control_receipt(state, op)
+        current = op
+        if state.operations.closed_prompt_candidate(op, binding):
+            current = await _control_receipt(state, op)
         if current.get("receiptState") == "missing" and await _closed_prompt_absent(state, binding, current):
             proof = state.operations.resolve_prompt(device, binding, key, turn_id, digest, closed_journal=True)
+        elif state.operations.rejection_candidate(current, binding):
+            try:
+                rejection = json.loads(current["response"])
+            except (TypeError, ValueError):
+                return proof, current
+            if isinstance(rejection, dict) and await _closed_prompt_proof(state, binding, current, rejection=rejection):
+                live = state.recovery.authorize(device, request, binding["id"], disclose=True)
+                if live == binding:
+                    proof = state.operations.resolve_prompt(device, binding, key, turn_id, digest, rejected=current)
         return proof, current
 
 
@@ -1009,9 +1048,9 @@ async def reconcile_prompt_admission(sid: str, body: PromptAdmissionResolve, req
     _policy(state, device, binding, request, require_model=False, require_sdk=False)
     if state.nodes.revoked(binding['node_id']):
         raise GateError(503, 'node_unavailable', 'Router отозван')
-    if binding['status'] == 'closed':
+    if binding['status'] in ('ready', 'closed'):
         proof, current = await _resolve_closed_prompt(
-            state, device, binding, body.requestId, body.turnId, body.bodySha256)
+            state, device, binding, body.requestId, body.turnId, body.bodySha256, request)
         if proof['outcome'] != 'not_sent' and current and current['state'] == 'complete' and current['status'] == 202:
             try:
                 ack = json.loads(current['response'])
