@@ -20,6 +20,7 @@ import httpx
 from pydantic import BaseModel, Field, model_validator
 from .errors import GateError, GateFreshNodeError, FileReadRestarted
 from .node_channel import ChannelClient
+from .direct_transport import DirectTransport
 from .upload_bandwidth import UploadBandwidth
 from .create_trace import CreateWireTrace, ingress_id
 
@@ -166,13 +167,10 @@ class Nodes:
                 context.load_cert_chain(n.cert_file, n.key_file)
             # Retire idle sockets before Router's 5 s keep-alive, allowing time for tunnel latency.
             file_url = n.file_url or (n.url if n.direct_lanes else "")
-            for url, pool in ((n.url, self.clients), (file_url, self.file_clients),
-                              (n.url if n.direct_lanes else "", self.event_clients)):
+            for url, pool, lane in ((n.url, self.clients, "control"), (file_url, self.file_clients, "file"),
+                                    (n.url if n.direct_lanes else "", self.event_clients, "events")):
                 if url:
-                    pool[n.node_id] = httpx.AsyncClient(base_url=url.rstrip("/"),
-                        headers={"X-Atlas-Token": token}, follow_redirects=False, trust_env=False,
-                        verify=context, timeout=httpx.Timeout(70, connect=5),
-                        limits=httpx.Limits(keepalive_expiry=3.0))
+                    pool[n.node_id] = self._http_client(n, url, token, context, pool, lane)
         self._file_origins: dict[str, FileReadOrigin] = {}
         self._file_probes: set[asyncio.Task] = set()
         self._probes: dict[str, asyncio.Task] = {}
@@ -193,6 +191,23 @@ class Nodes:
             store._exec("CREATE TABLE IF NOT EXISTS router_quota_observations(key TEXT PRIMARY KEY, value REAL NOT NULL)")
             self.quota_seen = {r["key"]: r["value"] for r in store._all("SELECT * FROM router_quota_observations")}
 
+
+    def _http_client(self, node, url, token, context, pool, lane):
+        def eligible(request):
+            expected = request.headers.get("X-Atlas-Boot")
+            observed = self.snapshots.get(node.node_id, {}).get("bootId")
+            return (self.config.get(node.node_id) is node and node.enabled and not self.revoked(node.node_id)
+                    and pool.get(node.node_id) is client and not client.is_closed
+                    and (not expected or not observed or observed == expected))
+
+        options = dict(verify=context, limits=httpx.Limits(keepalive_expiry=3.0))
+        if node.direct_lanes:
+            options = dict(transport=DirectTransport(node_id=node.node_id, lane=lane, trust_env=False,
+                                                     eligible=eligible, **options))
+        client = httpx.AsyncClient(base_url=url.rstrip("/"), headers={"X-Atlas-Token": token},
+                                   follow_redirects=False, trust_env=False,
+                                   timeout=httpx.Timeout(70, connect=5), **options)
+        return client
 
     async def close(self):
         pending = [*self._probes.values(), *self._file_probes]

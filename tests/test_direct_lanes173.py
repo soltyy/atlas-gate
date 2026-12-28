@@ -57,7 +57,7 @@ async def test_event_transport_rejects_foreign_or_silent_stream(tmp_path, monkey
             raise httpx.ReadTimeout("no heartbeat", request=request)
         return httpx.Response(200, headers={"X-Atlas-Node": "n", "X-Atlas-Boot": "foreign"})
     make_client = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: make_client(**kw, transport=httpx.MockTransport(reply)))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: make_client(**{**kw, "transport": httpx.MockTransport(reply)}))
     nodes = Nodes(str(cfg), tokens={"TEST": "test-key"})
     try:
         await nodes.probe("n")

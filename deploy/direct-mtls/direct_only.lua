@@ -79,12 +79,14 @@ local function check(router, path, generation)
             path.outcome = outcome
         end
     end
-    router.results:push({generation=generation, outcome=outcome})
+    router.results:push({generation=generation, outcome=outcome, path=path.name})
 end
 
-local function pair(router, allow_recheck)
+local function pair(router, retry_for)
     router.generation = router.generation + 1
     local generation = router.generation
+    local epoch = router.owner.epoch
+    local retry_direct = retry_for == "standby" and router.owner.recovery_boot == router.owner.boot
     for _, path in ipairs(router.paths) do
         core.register_task(check, router, path, generation)
     end
@@ -92,10 +94,20 @@ local function pair(router, allow_recheck)
     while pending > 0 do
         local result = router.results:pop_wait()
         if result.generation == generation then
-            if allow_recheck and result.outcome == "unavailable" then
-                return true
+            if not retry_for and result.outcome == "unavailable" then
+                return result.path
             end
-            pending = pending - 1
+            -- In direct-only mode an unavailable standby can supersede the
+            -- first direct probe. Give the surviving direct probe one retry
+            -- of its own without changing the generation or probing FI again.
+            if retry_direct and result.path == "direct" and result.outcome == "unavailable"
+                    and generation == router.generation and epoch == router.owner.epoch
+                    and not router.direct.foreign and not router.standby.foreign then
+                retry_direct = false
+                core.register_task(check, router, router.direct, generation)
+            else
+                pending = pending - 1
+            end
         end
     end
     return false
@@ -103,7 +115,8 @@ end
 
 local function monitor(router)
     while true do
-        if pair(router, true) then pair(router, false) end
+        local retry_for = pair(router)
+        if retry_for then pair(router, retry_for) end
         core.msleep(interval)
     end
 end
