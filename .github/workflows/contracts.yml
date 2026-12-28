@@ -20,7 +20,9 @@ jobs:
       - name: Install distribution HAProxy
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends haproxy tcpdump
+          sudo apt-get install -y --no-install-recommends haproxy tcpdump lua5.4
+      - name: Check direct probe ordering, revocation and late ownership evidence
+        run: lua5.4 tests/ops/direct_recheck.lua
       - name: Exercise failover in a loopback-only network namespace
         run: |
           sudo unshare --net -- bash -eu -c '
