@@ -125,7 +125,7 @@ class Operations:
         return self.store._one('SELECT * FROM router_admission_fences WHERE id=? AND device_id=? AND org=? AND session_id=?',
                               (self.key(device, request_id), device.device_id, device.org, binding['id']))
 
-    def resolve_prompt(self, device, binding, request_id, turn_id, digest, *, closed_journal=False):
+    def resolve_prompt(self, device, binding, request_id, turn_id, digest, *, closed_journal=False, rejected=None):
         """Linearization point shared with begin; never calls Router or SDK."""
         rid = self.key(device, request_id)
         with self.store._lock:
@@ -149,6 +149,15 @@ class Operations:
                          binding['node_id'], binding['boot_id'], binding['sdk_id'], binding['route'], binding['model'])).fetchone()
                     and not db.execute("SELECT 1 FROM router_usage_receipts WHERE session_id=? AND turn_id=?",
                                        (binding['id'], turn_id)).fetchone())
+                # A complete rejection has already released its reservation. Share
+                # the fence with the missing-command path, never its quota refund.
+                confirmed = False
+                if rejected is not None and old and dict(old) == rejected and self.rejection_candidate(rejected, binding):
+                    source = db.execute("SELECT b.* FROM router_bindings b JOIN devices d USING(device_id) "
+                                        "WHERE b.id=? AND b.org=d.org AND d.revoked_at IS NULL", (binding["id"],)).fetchone()
+                    confirmed = (source is not None and dict(source) == binding and binding["org"] == device.org
+                                 and not db.execute("SELECT 1 FROM router_usage_receipts WHERE session_id=? AND turn_id=?",
+                                                    (binding["id"], turn_id)).fetchone())
                 sealed = db.execute('SELECT * FROM router_admission_fences WHERE id=? OR (device_id=? AND session_id=? AND turn_id=?)',
                                     (rid, device.device_id, binding['id'], turn_id)).fetchone()
                 if sealed:
@@ -156,19 +165,21 @@ class Operations:
                             sealed['session_id'] != binding['id'] or sealed['turn_id'] != turn_id or sealed['body_sha256'] != digest):
                         raise GateError(409, 'idempotency_conflict', 'Отрицательная квитанция относится к другому intent')
                     result = json.loads(sealed['response'])
-                elif old and not closed_negative and not self._prompt_rejection(old, device, binding, digest):
+                elif rejected is not None and not confirmed:
+                    result = {"version": 1, "outcome": "unknown", "commandId": rid, "reason": "source_changed"}
+                elif old and not (closed_negative or confirmed) and not self._prompt_rejection(old, device, binding, digest):
                     result = {'version': 1, 'outcome': 'unknown', 'commandId': rid,
                               'requestId': request_id, 'sessionId': binding['id'], 'turnId': turn_id,
                               'receiptState': old['state'], 'reason': 'observe_existing_command'}
                 elif db.execute('SELECT id FROM router_operations WHERE device_id=? AND turn_id=? AND id!=? '
                                 'AND (session_id=? OR ?)', (device.device_id, turn_id, rid, binding['id'],
-                                                             closed_negative)).fetchone():
+                                                             closed_negative or confirmed)).fetchone():
                     result = {'version': 1, 'outcome': 'unknown', 'commandId': rid,
                               'reason': 'turn_exists_under_another_key'}
                 else:
                     # Existing proven rejection uses its original target, even if
                     # a later read-only recovery has advanced the binding's boot.
-                    target = json.loads(old['admission_rejection']) if old and not closed_negative else {
+                    target = json.loads(old['admission_rejection']) if old and not (closed_negative or confirmed) else {
                         'nodeId': binding['node_id'], 'bootId': binding['boot_id'],
                         'route': binding['route'], 'model': binding['model']}
                     result = {'version': 1, 'outcome': 'not_sent', 'proofType': 'admission_fence',
@@ -177,6 +188,10 @@ class Operations:
                               'turnId': turn_id, 'bodySha256': digest, 'nodeId': target['nodeId'],
                               'bootId': target['bootId'], 'route': target['route'], 'model': target['model'],
                               'sealed': True, 'requiresNewIntent': True}
+                    if confirmed:
+                        result["code"] = "dead_transport_before_admission"
+                        db.execute("UPDATE router_bindings SET status='closed' WHERE id=?", (binding["id"],))
+                        db.execute("UPDATE router_operations SET finished=1 WHERE id=?", (rid,))
                     db.execute('INSERT INTO router_admission_fences VALUES (?,?,?,?,?,?,?,?)',
                                (rid, device.device_id, device.org, binding['id'], turn_id, digest,
                                 json.dumps(result, ensure_ascii=False), time.time()))
@@ -188,6 +203,16 @@ class Operations:
             except BaseException:
                 db.execute('ROLLBACK')
                 raise
+
+    @staticmethod
+    def rejection_candidate(op, binding):
+        return (binding["status"] in ("ready", "closed") and binding["local_id"] and binding["sdk_id"]
+                and op["state"] == "complete" and op["status"] == 404 and op["response"]
+                and not op["accounted"] and op["turn_id"] and op["body_sha256"]
+                and op["boot_id"] and op["boot_id"] == binding["boot_id"] and op["node_id"] == binding["node_id"]
+                and op["device_id"] == binding["device_id"] and op["session_id"] == binding["id"]
+                and op["method"] == "POST"
+                and op["path"] == "/v1/sessions/" + quote(binding["local_id"], safe="") + "/prompt")
 
     @staticmethod
     def closed_prompt_candidate(op, binding):

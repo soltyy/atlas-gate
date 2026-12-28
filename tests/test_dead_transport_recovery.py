@@ -9,10 +9,36 @@ from .test_network_gate import create, events, network  # noqa: F401
 from .test_recovery_coordinator import ack_body, inventory, post
 
 
-@pytest.mark.parametrize("fault", [None, "boot", "unsupported", "missing", "key", "detail",
-                                   "receipt", "events", "reconcile", "version", "cursor",
-                                   "pending", "wrong_sdk", "foreign_node", "wrong_status"])
-async def test_dead_transport_checkpoint(network, monkeypatch, fault):
+def test_admission_protocol_is_capability_based():
+    from atlas_gate.gate.agent import _pre_admission_rejection
+    binding, op = {"local_id": "original"}, {"turn_id": "intent"}
+    info = {"routerVersion": "future", "capabilities": ["closed_prompt_rejection_v1"]}
+    proof = {"version": 1, "code": "dead_transport_before_admission", "outcome": "not_sent",
+             "sessionId": "original", "turnId": "intent"}
+    legacy = {"detail": "сессия original не найдена: умерла — closed"}
+    assert _pre_admission_rejection(info, binding, op, {"promptAdmission": proof})
+    assert not _pre_admission_rejection(info, binding, op, legacy)
+    for changed in ({"turnId": "sibling"}, {"sessionId": "other"}, {"version": True},
+                    {"version": 2}, {"code": "unknown"}, {"outcome": "unknown"}):
+        assert not _pre_admission_rejection(info, binding, op, dict(legacy, promptAdmission={**proof, **changed}))
+    old = {"routerVersion": "0.8.59"}
+    assert _pre_admission_rejection(old, binding, op, legacy)
+    assert not _pre_admission_rejection(old, binding, op, dict(legacy, promptAdmission=proof))
+    assert not _pre_admission_rejection(old, binding, op, {"detail": "сессия original не найдена"})
+
+
+@pytest.mark.parametrize("reason,fault", [
+    ("sdk_steer_stopped_transport", None),
+    ("sdk_steer_stopped_transport", "current"),
+    ("sdk_auth_required", "current"),
+    ("sdk_auth_required", "closed"),
+    ("another_sdk_disconnect", "current"),
+    ("", "reason"),
+    *(("sdk_auth_required", f) for f in (
+        "boot", "unsupported", "missing", "key", "detail", "receipt", "events", "reconcile",
+        "version", "version_changed", "cursor", "pending", "wrong_sdk", "foreign_node", "wrong_status")),
+])
+async def test_dead_transport_checkpoint(network, monkeypatch, reason, fault):
     client, app, routers, _, credentials, _ = network
     state = app.state.gate
     sid = await create(client)
@@ -28,13 +54,14 @@ async def test_dead_transport_checkpoint(network, monkeypatch, fault):
     entry = router.state.registry.get(local)
     if entry.task is not None:
         await entry.task
-    entry.session.dead = "sdk_steer_stopped_transport"
+    entry.session.dead = reason or " "
     tid, key = "t-resume", "prompt:t-resume"
     body = {"id": tid, "text": "never execute this"}
     rid = state.operations.key(type("Owner", (), {"device_id": credentials["device_id"]}), key)
     denied = await client.post(path + "/prompt?mode=async", json=body, headers={"Idempotency-Key": key})
     assert denied.status_code == 404, denied.text
-    await state.routing.sync_bindings()
+    if fault in (None, "closed"):
+        await state.routing.sync_bindings()
 
     def operation():
         return state.store._one("SELECT * FROM router_operations WHERE id=?", (rid,))
@@ -44,7 +71,10 @@ async def test_dead_transport_checkpoint(network, monkeypatch, fault):
                 for table in ("usage", "agent_turns", "router_usage_receipts")]
 
     initial = operation()
-    detail = {"detail": f"сессия {local} не найдена: умерла — sdk_steer_stopped_transport"}
+    detail = {"detail": f"сессия {local} не найдена: умерла — {reason or ' '}"}
+    if "promptAdmission" in denied.json():
+        detail["promptAdmission"] = {"version": 1, "code": "dead_transport_before_admission",
+                                     "outcome": "not_sent", "sessionId": local, "turnId": tid}
     assert initial["status"] == 404 and initial["state"] == "complete"
     assert json.loads(initial["response"]) == detail
     assert journal.command(rid)["status"] == 404
@@ -54,8 +84,14 @@ async def test_dead_transport_checkpoint(network, monkeypatch, fault):
 
     async def advertised(node_id):
         info = dict(await probe(node_id))
-        info["routerVersion"] = "0.8.59" if fault == "version" else "0.8.58"
+        info["routerVersion"] = "0.8.58" if fault is None else "0.8.59"
+        if fault == "version":
+            info["routerVersion"] = "0.8.57"
+        if fault == "version_changed" and ("GET", cmd) in reads:
+            info["routerVersion"] = "0.8.58"
         caps = {"closed_prompt_absence_v1", "durable_commands", "durable_events"}
+        if "promptAdmission" in detail and fault not in ("version", "reason"):
+            caps.add("closed_prompt_rejection_v1")
         if fault == "unsupported":
             caps.remove("closed_prompt_absence_v1")
         info["capabilities"] = sorted(caps)
@@ -110,10 +146,22 @@ async def test_dead_transport_checkpoint(network, monkeypatch, fault):
     }
     if fault == "cursor":
         manifest["observation"] = {"lastAppliedSeq": 1}
-    plan = await post(client, "/harness/recovery/cases", manifest, "case")
+    reopened = fault == "current" and reason == "sdk_auth_required"
+    if reopened:
+        manifest["observation"] = {"lastAppliedSeq": 0}
+        with monkeypatch.context() as transient:
+            async def unavailable(*args):
+                return None
+            transient.setattr(state.nodes, "probe", unavailable)
+            plan = await post(client, "/harness/recovery/cases", manifest, "case")
+            assert plan["operations"][0]["outcome"] == "outcome_unknown"
+    else:
+        plan = await post(client, "/harness/recovery/cases", manifest, "case")
     assert plan["next"]["businessDispatchAllowed"] is False
     await post(client, "/harness/recovery/inventories/" + inv["inventoryId"] + "/seal", {"version": 1}, "seal")
-    if fault:
+    if reopened:
+        plan = (await client.get("/harness/recovery/cases/" + plan["recoveryId"])).json()
+    if fault not in (None, "current", "closed"):
         assert plan["operations"][0]["outcome"] == "outcome_unknown"
         assert not any(a["kind"] == "resolve_source_checkpoint" for a in plan["actions"])
     else:
@@ -134,8 +182,31 @@ async def test_dead_transport_checkpoint(network, monkeypatch, fault):
         assert settled["state"] == "completed" and settled["next"]["businessDispatchAllowed"] is True
         assert settled["resume"]["replacementRequired"] is True
         assert settled["resume"]["businessReplayAllowed"] is False
+        query = {"version": 1, "requestId": key, "turnId": tid, "bodySha256": body_sha256(body)}
+        for reply in (await client.get(path + "/commands", params={"requestId": key}),
+                      await client.get(path + "/commands/" + rid),
+                      await client.post(path + "/commands/reconcile", json=query)):
+            assert reply.status_code == 409 and reply.json()["recovery"]["outcome"] == "not_sent", reply.text
+            assert reply.json()["recovery"]["commandId"] == rid
+            assert reply.json()["recovery"]["requiresNewIntent"] is True
+        mismatch = await client.post(path + "/commands/reconcile", json=dict(query, bodySha256="a" * 64))
+        assert mismatch.status_code == 409 and "recovery" not in mismatch.json()
     # Registering the recovery case itself is the sole permitted control write.
     assert all(method == "GET" or (method, target) == ("POST", "/v1/recovery/cases")
                for method, target in reads), reads
     assert journal.turn(local, tid) is None and journal.receipt(local, tid) is None
-    assert operation() == initial and accounting() == quota
+    expected = dict(initial, finished=1) if fault == "current" else initial
+    assert operation() == expected and accounting() == quota
+    if fault not in (None, "closed"):
+        assert state.store._one("SELECT status FROM router_bindings WHERE id=?", (sid,))["status"] == (
+            "closed" if fault == "current" else "ready")
+    if reopened:
+        resumed = await client.post("/harness/agent/sessions", json={
+            "model": "stub-fast", "resumeSessionId": alias, "allowHistoryFallback": False})
+        assert resumed.status_code == 200 and resumed.json()["resumed"] is True
+        successor = resumed.json()["id"]
+        assert (await client.post(f"/harness/agent/sessions/{successor}/prompt?mode=async",
+                                  json={"id": "fresh", "text": "next"})).status_code == 202
+        final = await events(client, successor, "fresh", terminal=True)
+        assert "[помню: 1]" in next(e["text"] for e in final if e["type"] == "result")
+        assert journal.turn(local, tid) is None
