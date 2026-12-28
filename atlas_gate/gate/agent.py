@@ -1119,6 +1119,15 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
         fresh = fresh and op["state"] == "prepared"
         file_preflight = file_upload and op['file_preflight'] is not None
         record_file_refusal = False
+        dispatched = False
+
+        def uncertain():
+            state.operations.unknown(op["id"])
+            if dispatched and op["state"] == "unknown" and getattr(state, "observer", None):
+                # New evidence after an authorized dispatch, even if the state
+                # was already unknown. Receipt-only reads do not reset a budget.
+                state.observer.redispatched(op["node_id"], op["id"])
+
         stop_owner = turn_stop.owner(op)
         if op["state"] == "complete" and not not_sent:
             if op.get('steer'):
@@ -1195,15 +1204,16 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
             record_file_refusal = file_upload and (fresh or file_preflight)
             if image_owner is not None:
                 await _check_image_owner(state, binding, *image_owner)
+            dispatched = True
             response = await state.nodes.request(
                 binding["node_id"], op['method'], op["path"], content=raw, params=params,
                 expected_boot=op["boot_id"] or binding["boot_id"], request_id=op["id"], **extra)
         except asyncio.CancelledError:
-            state.operations.unknown(op["id"])
+            uncertain()
             raise
         except GateError as failed:
             if stop_owner:
-                state.operations.unknown(op['id'])
+                uncertain()
                 raise _tool_result_pending(op) from failed
             if record_file_refusal and isinstance(failed, GateFreshNodeError):
                 refused = httpx.Response(503, json={'error': {'code': failed.code,
@@ -1225,7 +1235,7 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
                 if (tools and failed.retryable) or (op['method'] == 'POST' and op['path'].endswith('/tool_result')):
                     raise _tool_result_pending(op) from failed
                 return response
-            state.operations.unknown(op["id"])
+            uncertain()
             log.warning("command pending: command=%s node=%s code=%s cause=%s",
                         op["id"], binding["node_id"], failed.code,
                         type(failed.__cause__).__name__ if failed.__cause__ else "none")
@@ -1233,14 +1243,14 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
                 raise _tool_result_pending(op) from failed
             raise
         except (ValueError, KeyError, TypeError, AttributeError) as failed:
-            state.operations.unknown(op["id"])
+            uncertain()
             raise _tool_result_pending(op) from failed
         try:
             if stop_owner and not turn_stop.definitive(response.status_code, response.json(), stop_owner):
                 raise ValueError('unconfirmed scoped Stop receipt')
             state.operations.complete(op["id"], response)
         except (ValueError, KeyError, TypeError, AttributeError) as failed:
-            state.operations.unknown(op['id'])
+            uncertain()
             raise _tool_result_pending(op) from failed
         return response
 
@@ -1628,6 +1638,14 @@ async def agent_steer(sid: str, body: SteerRequest, request: Request, device: De
                 _policy(state, active, current, request)
             validate_prompt(PromptRequest(id=body.clientMessageId, text=body.text, attachments=body.attachments),
                             None)  # Legacy prompt/upload ceilings are not strong SDK input limits.
+        except asyncio.CancelledError:
+            # The target verification is read-only. No dispatch has begun.
+            import httpx
+            state.operations.complete(op['id'], httpx.Response(409, json={
+                'error': {'code': 'steer_preflight_cancelled', 'message': 'Проверка адресата прервана',
+                          'state': 'not_applied', 'deliveryState': 'not_sent'},
+                'steer': {**metadata, 'state': 'not_applied'}}))
+            raise
         except GateError as failed:
             import httpx
             response = httpx.Response(failed.status, json={
@@ -1806,16 +1824,9 @@ async def agent_delete(sid: str, request: Request, device: Device = Depends(requ
     if binding["status"] == "closed":
         return JSONResponse({"ok": True})
     response = await _delegate(request, device, sid, "DELETE", "")
-    # A proxy 404, redirect or malformed ACK cannot establish closure.
-    try:
-        ack = json.loads(response.body) if response.status_code == 200 else None
-    except (ValueError, RecursionError):
-        ack = None
-    if isinstance(ack, dict) and ack.get("ok") is True:
-        state.store._exec("""UPDATE router_bindings SET status='closed'
-            WHERE id=? AND node_id=? AND boot_id=? AND local_id=? AND device_id=? AND org=?""",
-            (sid, binding["node_id"], binding["boot_id"], binding["local_id"], device.device_id, device.org))
-    elif response.status_code == 404:
+    # Positive receipts are projected atomically by Operations.complete.
+    # A proxy 404 cannot establish closure.
+    if response.status_code == 404:
         for group in state.routing.binding_groups(sid=sid).values():
             await state.routing.sync_group(group)
     return response

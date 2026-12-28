@@ -39,6 +39,7 @@ class Recovery:
         self.workers = {}
         self.started = False
         self.retry = {}
+        self.active = set()
         self.boots = {}
         self.failed_watches = {}
 
@@ -46,8 +47,10 @@ class Recovery:
         loop = asyncio.get_running_loop()
         store = self.state.store
 
-        def hint(kind, node, key):
+        def hint(kind, node, key, turn):
             try:
+                if kind == "usage":
+                    key = (key, turn)
                 # Give the in-flight delivery and immediate client receipt
                 # lookup priority. Coalesce on a single source-specific retry.
                 if kind in {"receipt", "withdraw", "binding"}:
@@ -59,18 +62,19 @@ class Recovery:
 
         with store._lock:
             db = store._db
-            db.create_function("atlas_dirty", 3, hint)
+            db.create_function("atlas_dirty", 4, hint)
             for i, (table, column, condition, kind, key) in enumerate(_HINTS):
+                turn = "NEW.turn_id" if kind == "usage" else "NULL"
                 db.execute(f"""CREATE TEMP TRIGGER atlas_hint_{i} AFTER UPDATE OF {column}
                     ON main.{table} WHEN {condition}
-                    BEGIN SELECT atlas_dirty('{kind}', NEW.node_id, NEW.{key}); END""")
+                    BEGIN SELECT atlas_dirty('{kind}', NEW.node_id, NEW.{key}, {turn}); END""")
 
     def _remove(self):
         store = self.state.store
         with store._lock:
             for i in range(len(_HINTS)):
                 store._db.execute(f"DROP TRIGGER IF EXISTS temp.atlas_hint_{i}")
-            store._db.create_function("atlas_dirty", 3, None)
+            store._db.create_function("atlas_dirty", 4, None)
 
     def signal(self, kind, node, key, attempt=0):
         if not self.started:
@@ -102,18 +106,28 @@ class Recovery:
             while items:
                 key = next(iter(items))
                 attempt = items.pop(key)
+                self.active.add((kind, node, key))
                 try:
                     async with asyncio.timeout(75):
                         retry = await self._process(kind, node, key)
                 except Exception:
                     log.exception("Recovery observation failed kind=%s node=%s", kind, node)
                     retry = True
+                finally:
+                    self.active.discard((kind, node, key))
                 if retry:
                     self._later(kind, node, key, attempt)
                 await asyncio.sleep(0)  # yield between distinct sources
         finally:
             self.workers.pop(lane, None)
             self.pending.pop(lane, None)
+
+    def redispatched(self, node, rid):
+        if self.started:
+            timer = self.retry.pop(("receipt", node, rid), None)
+            if timer:
+                timer.cancel()
+            self._later("receipt", node, rid, 0)
 
     def creation_ended(self, node, sid):
         if self.started and self.state.store._one(
@@ -124,11 +138,11 @@ class Recovery:
         if not self.started:
             return
         token = (sid, turn)
-        if not any(row["turn_id"] == turn for row in self.state.operations.pending_usage(sid)):
+        if not self.state.operations.pending_usage(sid, turn):
             self.failed_watches.pop(token, None)
             return
         failures = self.failed_watches.get(token, 0)
-        self._later("usage", node, sid, failures)
+        self._later("usage", node, token, failures)
         if failures < len(self.delays):
             self.failed_watches[token] = failures + 1
         else:
@@ -145,6 +159,8 @@ class Recovery:
         from .idle_files import withdrawals
         s = self.state
         def add(kind, node, key):
+            if (kind, node, key) in self.active or (kind, node, key) in self.retry:
+                return
             if only is None or only == node:
                 self.signal(kind, node, key)
 
@@ -154,12 +170,16 @@ class Recovery:
         unresolved = set()
         for node, (_, rows) in s.operations.receipt_groups(s.nodes).items():
             for row in rows:
+                # Discovery can itself be triggered by an in-flight preflight.
+                # That request owns its result until it completes or fails.
+                if s.operations.delivery_lock(row["id"]).locked():
+                    continue
                 unresolved.add(row["session_id"])
                 add("receipt", node, row["id"])
         for row in withdrawals(s.store):
             add("withdraw", row["node_id"], row["id"])
         for row in s.operations.pending_usage():
-            add("usage", row["node_id"], row["session_id"])
+            add("usage", row["node_id"], (row["session_id"], row["turn_id"]))
         for node, rows in s.routing.binding_groups().items():
             boot = s.nodes.snapshots.get(node, {}).get("bootId")
             if only is not None and only != node:
@@ -181,11 +201,12 @@ class Recovery:
             self._inventory(node)
             return False
         if kind == "usage":
-            for row in s.operations.pending_usage(key):
+            sid, turn = key
+            for row in s.operations.pending_usage(sid, turn):
                 if row["node_id"] != node:
                     continue
                 binding = s.store._one("SELECT * FROM router_bindings WHERE id=? AND node_id=? AND device_id=?",
-                                       (key, node, row["device_id"]))
+                                       (sid, node, row["device_id"]))
                 dev = s.store.device(row["device_id"])
                 if binding and dev and binding["org"] == dev["org"]:
                     device = Device(dev["device_id"], dev["org"], dev["user_id"], dev["user_email"], dev["user_name"], dev)

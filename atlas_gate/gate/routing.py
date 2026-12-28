@@ -127,8 +127,12 @@ class Routing:
                     created = dict(created)
                     created.pop('adaptiveFiles')
             raw = json.dumps(created)
-            db.execute("UPDATE router_bindings SET status='ready',local_id=?,response=? WHERE id=?",
-                       (local_id, raw, sid))
+            db.execute("""UPDATE router_bindings SET local_id=?,response=?,
+                status=CASE WHEN EXISTS (SELECT 1 FROM devices d
+                    WHERE d.device_id=router_bindings.device_id AND d.revoked_at IS NOT NULL)
+                    THEN 'closing' ELSE 'ready' END WHERE id=?""", (local_id, raw, sid))
+            if db.execute("SELECT 1 FROM router_bindings WHERE id=? AND status='closing'", (sid,)).fetchone():
+                raise GateError(401, "device_revoked", "Устройство отозвано во время создания сессии")
         return 200, raw.encode()
 
     def get(self, sid, device, *, include_closed=False):
@@ -498,6 +502,8 @@ class Routing:
             return await self.dispatch_creation(sid, node_id, boot_id, key, body, reasoning_snapshot, recovery_source)
         finally:
             self.active_creations.discard(sid)
+            if (observer := getattr(self.store, "observer", None)) is not None:
+                observer.creation_ended(node_id, sid)
 
     async def dispatch_creation(self, sid, node_id, boot_id, key, body, reasoning_snapshot, recovery_source,
                                 *, reconciling=False):

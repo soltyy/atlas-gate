@@ -199,6 +199,9 @@ def revoke_device(store, device_id):
                 accepted = json.loads(binding.get('response') or '{}').get('sdkTools') or {}
                 if binding['scoped'] or (binding['sdk_id'] and accepted.get('files') is True):
                     db.execute(_REVOKE, (_tombstone(binding), binding['id']))
+                elif binding['status'] == 'ready':
+                    # Queue every independent owner before the first network await.
+                    db.execute("UPDATE router_bindings SET status='closing' WHERE id=?", (binding['id'],))
             db.execute('COMMIT')
         except BaseException:
             db.execute('ROLLBACK')

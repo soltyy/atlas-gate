@@ -37,6 +37,7 @@ class ContextWindows:
         self.requested = asyncio.Event()
         self.pending = set()
         self.refresh_after = {}
+        self.valid_until = float("inf")
         state.store._exec("""CREATE TABLE IF NOT EXISTS router_context_windows (
             node_id TEXT NOT NULL, model TEXT NOT NULL, boot_id TEXT NOT NULL,
             effective INTEGER, full INTEGER, source TEXT NOT NULL,
@@ -151,6 +152,8 @@ class ContextWindows:
             elif row['effective'] is None:
                 status = 'unknown'
             else:
+                self.valid_until = min(self.valid_until, info['observed'] + FRESH_SECONDS,
+                                       time.monotonic() + FRESH_SECONDS - (time.time() - row['observed']))
                 values.append(row['effective']);fulls.append(row['full']);sources.append(row['source']);continue
             return {'context_window':None,'context_full_window':None,'context_status':status,'limits_source':'unknown','context_source':'unknown'}
         return {'context_window':min(values) if values else None,
@@ -199,6 +202,13 @@ class ContextWindows:
 
     async def poll(self):
         await asyncio.gather(*(self._poll_node(group) for group in self._groups().values()))
+
+    async def before_profile(self):
+        # A stale ETag must not return 304 for a previously current projection.
+        # Expire the local evidence first. The remote refresh stays asynchronous.
+        if time.monotonic() >= self.valid_until:
+            self.state.project_contexts()
+        self.demand()
 
     def demand(self, node_id=None):
         """Coalesce profile reads. No sustained timer or repeated scan of idle sessions."""

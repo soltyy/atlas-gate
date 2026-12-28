@@ -334,8 +334,8 @@ class Nodes:
                 return None
             was = self.snapshots.get(node_id, {})
             self.snapshots[node_id] = dict(info, observed=time.monotonic())
-            if (getattr(self, "on_ready", None) and (node_id in self._probe_failures or
-                    (was and (was.get("bootId") != boot or (info.get("ready") and not was.get("ready")))))):
+            if (getattr(self, "on_ready", None) and
+                    (was.get("bootId") != boot or (info.get("ready") and not was.get("ready")))):
                 self.on_ready(node_id, boot)
             if (origin is not None and self._file_origins.get(node_id) is origin
                     and origin.boot == previous_boot and origin.boot != info["bootId"]):
