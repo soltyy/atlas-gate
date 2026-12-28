@@ -2,6 +2,8 @@
 from __future__ import annotations
 import asyncio
 import time
+
+from .observations import periodic_by_node
 from urllib.parse import quote
 
 REFRESH_SECONDS = 30
@@ -102,8 +104,10 @@ class ContextWindows:
                          (binding['created'],turn_created),order, resolved=resolved,
                          may_reuse=may_reuse, enrich=context if enrich else None)
 
-    def catalog(self):
+    def catalog(self, only=None):
         for node_id, info in self.state.nodes.snapshots.items():
+            if only is not None and node_id != only:
+                continue
             for model in info.get('models',[]):
                 data = model.get('contextWindow')
                 if 'contextWindow' in model and data is None:
@@ -150,13 +154,17 @@ class ContextWindows:
                 'context_status':'current' if values else status,'limits_source':'router-sdk' if values else 'unknown',
                 'context_source':'router-catalog' if sources and all(s=='router-catalog' for s in sources) else 'session-sdk' if values else 'unknown'}
 
-    async def poll(self):
-        await asyncio.wait_for(self.state.nodes.refresh(),20)
-        self.catalog()
+    def _groups(self):
+        groups = {node.node_id: {} for node in self.state.nodes.config.values() if node.enabled}
         rows = self.state.store._all("SELECT * FROM router_bindings WHERE status='ready' ORDER BY created DESC")
-        selected = {}
         for row in rows:
-            selected.setdefault((row['node_id'],row['model']),row)
+            if row["node_id"] in groups:
+                groups[row["node_id"]].setdefault(row["model"], row)
+        # Re-project even if the last node was removed.
+        return {key: (key, rows) for key, rows in groups.items()} or {None: (None, {})}
+
+    async def _poll_node(self, group):
+        node_id, selected = group
         async def sample(binding):
             order = time.time_ns()
             try:
@@ -169,16 +177,20 @@ class ContextWindows:
             except Exception:
                 # A missing session is not permission to start/resume an SDK process.
                 return
-        await asyncio.gather(*(sample(b) for b in selected.values()))
+
+        if node_id is not None:
+            try:
+                info = await asyncio.wait_for(self.state.nodes.probe(node_id), 20)
+            except TimeoutError:
+                info = None
+            if info is not None and self.state.nodes.snapshots.get(node_id) is info:
+                self.catalog(only=node_id)
+                await asyncio.gather(*(sample(b) for b in selected.values()))
         await self.state.publish_contexts()
 
+    async def poll(self):
+        await asyncio.gather(*(self._poll_node(group) for group in self._groups().values()))
+
     async def run(self):
-        import logging
         await self.state.ready.wait()
-        while True:
-            try:
-                await self.poll()
-            except Exception:
-                logging.getLogger('atlas_gate').exception('context synchronization failed')
-                await self.state.publish_contexts()
-            await asyncio.sleep(REFRESH_SECONDS)
+        await periodic_by_node("context", self._groups, self._poll_node, REFRESH_SECONDS)

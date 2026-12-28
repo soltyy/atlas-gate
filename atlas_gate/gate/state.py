@@ -431,5 +431,9 @@ class GateState:
     # --- здоровье агентного бэкенда -------------------------------------------------------------
 
     async def agent_backend_ok(self) -> bool:
-        await self.nodes.refresh()
-        return any(info.get("ready") for info in self.nodes.snapshots.values())
+        async with self.nodes.observations() as observations:
+            for result in observations:
+                node_id, info = await result
+                if info and info.get("ready") is True and self.nodes.snapshots.get(node_id) is info:
+                    return True
+        return False
