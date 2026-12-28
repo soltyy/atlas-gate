@@ -1,6 +1,9 @@
 # Atlas Gate
 
-Текущий выпуск: **0.4.25** — [подтверждение identity после resume](docs/RELEASE-0.4.25.md).
+Gate **0.4.70** включает [восстановление соединения до отправки HTTP](docs/DEPLOYMENT.md#прямой-канал-gate-и-router).
+В кандидате **0.4.71** [сверка по событиям](docs/EVENT-RECOVERY-202.md)
+заменяет периодический обход журнала. Версию запущенной службы показывает
+`GET /harness/health` в поле `version`.
 
 Самостоятельный централизованный Gate для Atlas Harness/EDT и нескольких Router.
 Claude/Codex SDK, подписочные входы и SDK история находятся на Router. На одной
@@ -18,7 +21,10 @@ Account groups разделяют подписочные аккаунты; об�
 получает одну группу. Новая сессия выбирает готовый узел с доступной ёмкостью;
 resume/tools/interrupt/compact/events идут на сохранённый node.
 
-- [Реализация и задачи](docs/IMPLEMENTATION.md)
+- [Создание и закрытие сессии](docs/SESSION-CONTRACT.md)
+- [HTTP и сверка сохранённого результата инструмента](docs/SESSION-RESILIENCE-WIRE.md)
+- [Окна моделей и обновление профиля](docs/CONTEXT-WINDOWS.md)
+- [История разделения Gate и Router](docs/IMPLEMENTATION.md)
 - [Единый контракт восстановления Harness — Gate — Router (RFC)](docs/SESSION-RESILIENCE-CONTRACT.md)
 - [Поставленные возможности и границы клиентов](docs/SESSION-RESILIENCE-STATUS.md)
 - [Открытый каталог и настройки харнеса](docs/HARNESS-DISCOVERY.md)

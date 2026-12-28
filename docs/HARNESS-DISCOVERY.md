@@ -1,7 +1,6 @@
 # Каталог и настройки харнеса
 
-Кандидат Gate 0.1.0, [#9](https://github.com/soltyy/atlas-gate/issues/9).
-Рабочая служба этим изменением не обновляется. Контракт описан в `/openapi.json`:
+Базовый контракт [#9](https://github.com/soltyy/atlas-gate/issues/9) описан в `/openapi.json`:
 схемы `Discovery`, `HarnessSettings`, `ClientProfile`.
 
 ## Открытая ручка
@@ -13,7 +12,7 @@ agent_sessions_per_device, anthropic_version, agent_context_source=session-sdk.
 
 `models[]` — объединение всех настроенных моделей неархивных организаций:
 model, display_name, kind, protocol, context_window, max_output, enabled,
-limits_source=configured и стабильный catalog_id. Включены gateway и подписные
+limits_source и стабильный catalog_id. Включены gateway и подписные
 router-agent модели, в том числе настроенные, но выключенные. Одинаковые
 варианты объединяются; разные окна, протоколы или виды маршрутов сохраняются
 отдельно. `enabled=true` означает включение хотя бы в одной организации,
@@ -71,9 +70,9 @@ GET quota, текущий размер подписного контекста �
 
 Обе ручки возвращают ETag по каноническому JSON. Списки If-None-Match, слабое
 W/ сравнение и * поддерживаются; ответ 304 без тела. Discovery: public, no-cache;
-settings: private, no-cache и Vary: Authorization, X-API-Key. JSON модель/профиль
-обновляется после штатного admin reload; неизменная конфигурация сохраняет
-ETag после reload и restart. ETag settings отличается от ETag legacy JWS,
+settings: private, no-cache и Vary: Authorization, X-API-Key. ETag сохраняется
+при неизменном представлении. Перезапуск может изменить сведения об узле и
+статус окна даже при прежней конфигурации. ETag settings отличается от ETag legacy JWS,
 поскольку различаются представления. Изменения контракта требуют schema_version;
 profile_version описывает содержимое организации.
 
@@ -97,14 +96,16 @@ endpoint в установленной EDT этим Gate PR не заявляе�
 `profile.models[]`, discovery и `admin/orgs/{id}.model_contracts` используют
 один опубликованный снимок. Числа вложений входят в подписанный профиль;
 `attachment_routes` сохранён как совместимое представление тех же полей.
-Обновление снимка Router не меняет подпись, ETag или публичные числа до reload.
+Gate может обновить [окно модели](CONTEXT-WINDOWS.md) без admin reload.
+В кандидате 0.4.71 чтение settings или прежнего profile проверяет свежесть
+окна до ответа 304. Публичный discovery не заменяет обновление профиля.
 
 Ключ модели в организации — `route_id/model`. Вкладки «Модели» и «Агенты»
 показывают окно/ответ и шесть ограничений: файлов за ход, байт на файл,
 суммарных байт, символов текста, страниц PDF, пикселей страницы. Там же видны
 возможности и источник. Нулевые/отсутствующие значения отображаются как
-«неизвестно». Редактирование окна в черновике организации отражается в карточке
-агента; опубликованный профиль меняется только при сохранении. Числа не
+«неизвестно». Для router-agent источником окна служит SDK. Черновик
+организации не меняет подтверждённую ёмкость SDK. Числа не
 копируются в настройки или версии агента.
 
 `limits_source=configured` описывает лимит конфигурации Gate; `attachments.source`
