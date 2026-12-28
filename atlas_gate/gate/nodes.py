@@ -295,7 +295,13 @@ class Nodes:
                 retryable=True)
             return None
         try:
-            response = await self.clients[node_id].get("/v1/node")
+            # A subscriber can leave a shielded probe. Bound its owner too,
+            # including a peer that indefinitely trickles response bytes.
+            try:
+                async with asyncio.timeout(70):
+                    response = await self.clients[node_id].get("/v1/node")
+            except TimeoutError as timeout:
+                raise httpx.ReadTimeout("node observation expired") from timeout
             response.raise_for_status()
             info = response.json()
             if not isinstance(info, dict) or not isinstance(info.get("nodeId"), str) or not info["nodeId"]:
@@ -309,11 +315,16 @@ class Nodes:
                 self._record_probe_failure(node_id, 'backend_mismatch', 'UnexpectedBackend',
                                            "Router использует другого поставщика. Проверьте ATLAS_BACKEND.")
                 return None
-            if info.get("protocolVersion") != 1 or not info.get("bootId"):
+            boot = info.get("bootId")
+            if (type(info.get("protocolVersion")) is not int or info["protocolVersion"] != 1
+                    or not isinstance(boot, str) or not boot.isascii() or not boot.isprintable()
+                    or not boot or boot.strip() != boot):
                 raise ValueError("identity/protocol mismatch")
             if type(info.get("capacity")) is not int or info["capacity"] < 0:
                 raise ValueError("invalid capacity")
-            if not isinstance(info.get("models"), list):
+            if not isinstance(info.get("models"), list) or not all(
+                    isinstance(m, dict) and isinstance(m.get("value"), str) and m["value"]
+                    for m in info["models"]):
                 raise ValueError("invalid catalog")
             if not {"durable_commands", "durable_events"}.issubset(info.get("capabilities", [])):
                 raise ValueError("Gate требует дисковый журнал Router")
@@ -321,7 +332,11 @@ class Nodes:
                 self.snapshots.pop(node_id, None)
                 self._probe_failures.pop(node_id, None)
                 return None
+            was = self.snapshots.get(node_id, {})
             self.snapshots[node_id] = dict(info, observed=time.monotonic())
+            if (getattr(self, "on_ready", None) and
+                    (was.get("bootId") != boot or (info.get("ready") and not was.get("ready")))):
+                self.on_ready(node_id, boot)
             if (origin is not None and self._file_origins.get(node_id) is origin
                     and origin.boot == previous_boot and origin.boot != info["bootId"]):
                 # Supersede an old pin; new requests still authenticate the new
@@ -354,6 +369,28 @@ class Nodes:
                 self._record_probe_failure(node_id, 'identity_unconfirmed', 'InvalidNodeMetadata',
                     "Router не подтвердил NODE_ID или протокол с дисковым журналом. Проверьте NODE_ID и NODE_DB.")
             return None
+
+    @asynccontextmanager
+    async def observations(self):
+        """Independent observations only. Admission still verifies the entire required scope."""
+        async def observe(node):
+            try:
+                info = await self.probe(node.node_id)
+                if self.config.get(node.node_id) is node and node.enabled and not self.revoked(node.node_id):
+                    return node.node_id, info
+            except Exception:
+                log.exception("Router observation failed node=%s", node.node_id)
+            return node.node_id, None
+
+        observers = [asyncio.create_task(observe(n)) for n in self.config.values() if n.enabled]
+        try:
+            yield asyncio.as_completed(observers)
+        finally:
+            # Only cancel this subscriber's waiters. The underlying per-node
+            # probe belongs to Nodes and may also be observing a live turn.
+            for task in observers:
+                task.cancel()
+            await asyncio.gather(*observers, return_exceptions=True)
 
     async def refresh(self):
         await asyncio.gather(*(self.probe(n.node_id) for n in self.config.values() if n.enabled))

@@ -91,6 +91,13 @@ class Operations:
             store._exec('ALTER TABLE router_operations ADD COLUMN file_preflight TEXT')
         if 'idle_file_scope' not in columns:
             store._exec('ALTER TABLE router_operations ADD COLUMN idle_file_scope TEXT')
+        # Lookup by source, including historical withdrawals. Only outstanding
+        # successful prompts need a usage watcher on startup.
+        store._exec("""CREATE INDEX IF NOT EXISTS router_operation_owner_turn
+                       ON router_operations(session_id,turn_id)""")
+        store._exec("""CREATE INDEX IF NOT EXISTS router_pending_usage
+                       ON router_operations(session_id,turn_id,device_id)
+                       WHERE state='complete' AND status<400 AND turn_id IS NOT NULL AND accounted=0""")
         store._exec("""CREATE INDEX IF NOT EXISTS router_unresolved_operations ON router_operations(state)
                        WHERE state IN ('prepared','unknown')""")
         store._exec("""CREATE INDEX IF NOT EXISTS router_accounted_turn ON router_operations(session_id,turn_id)
@@ -485,6 +492,23 @@ class Operations:
                         db.execute('COMMIT')
                         return  # Only the projection can advance. The original ACK bytes stay immutable.
                 db.execute("UPDATE router_operations SET state='complete',status=?,response=?,file_preflight=NULL,finished=CASE WHEN path LIKE '%/compact' THEN 1 ELSE finished END WHERE id=?", (response.status_code, response.text, rid))
+                if (old and old['method'] == 'DELETE' and old['turn_id'] is None
+                        and old['boot_id'] and response.status_code == 200):
+                    # Atomically project the same acknowledgement whether it
+                    # came from DELETE or a later /commands read. A file grant
+                    # has a separate pinned withdrawal and settlement proof.
+                    owner = db.execute("""SELECT local_id,idle_file_revoke FROM router_bindings
+                        WHERE id=? AND device_id=? AND node_id=? AND boot_id=? AND status='ready'""",
+                        (old['session_id'], old['device_id'], old['node_id'], old['boot_id'])).fetchone()
+                    if owner and owner[0] and old['path'] == '/v1/sessions/' + quote(owner[0], safe=''):
+                        try:
+                            ack = response.json()
+                            withdrawal = json.loads(owner[1] or '{}')
+                        except (ValueError, RecursionError):
+                            ack = None
+                        if (isinstance(ack, dict) and ack.get('ok') is True
+                                and isinstance(withdrawal, dict) and not withdrawal.get('required')):
+                            db.execute("UPDATE router_bindings SET status='closed' WHERE id=?", (old['session_id'],))
                 if old and old["state"] != "complete" and old["quota_day"] and response.status_code >= 400:
                     user = db.execute("SELECT user_id FROM devices WHERE device_id=?", (old["device_id"],)).fetchone()
                     if user:
@@ -566,7 +590,20 @@ class Operations:
             except ValueError:
                 continue
 
+    def pending_usage(self, sid=None, turn=None):
+        return self.store._all("""SELECT DISTINCT o.node_id, o.device_id, o.session_id, o.turn_id
+            FROM router_operations o JOIN router_bindings b ON b.id=o.session_id
+            LEFT JOIN router_usage_receipts r ON r.session_id=o.session_id AND r.turn_id=o.turn_id
+            WHERE o.state='complete' AND o.status<400 AND o.turn_id IS NOT NULL
+              AND o.accounted=0 AND r.turn_id IS NULL""" +
+            (" AND o.session_id=? AND o.turn_id=?" if sid is not None else ""),
+            (sid, turn) if sid is not None else ())
+
     async def reconcile(self, nodes):
+        for group in self.receipt_groups(nodes).values():
+            await self.observe_receipts(group)
+
+    def receipt_groups(self, nodes, rid=None):
         # A child execution ends with its parent. A root steer additionally needs
         # session closure. Quieting an unknown never precludes explicit lookup
         # or a later steer_absorbed observation.
@@ -574,7 +611,7 @@ class Operations:
         # Router process. Filter in SQLite before loading large legacy queues.
         # File DELETEs, other commands and explicit receipt reads are unaffected.
         boots = {node: info.get('bootId') for node, info in getattr(nodes, 'snapshots', {}).items()}
-        rows = self.store._all("""SELECT o.*, b.local_id source_local, b.boot_id source_boot,
+        sql = """SELECT o.*, b.local_id source_local, b.boot_id source_boot,
                 b.status source_status, b.org source_org, b.sdk_id source_sdk
             FROM router_operations o LEFT JOIN router_bindings b ON o.state='unknown' AND b.id=o.session_id
                 AND b.node_id=o.node_id AND b.device_id=o.device_id
@@ -596,10 +633,26 @@ class Operations:
                       AND ((json_type(o.steer,'$.target') IS NULL AND b.status='closed' AND o.status=200)
                         OR (json_type(o.steer,'$.target')='object' AND o.status IN (200,503)
                             AND prompt.id=json_extract(o.steer,'$._terminalParentCommand')))
-                )""", (json.dumps(boots),))
+                )"""
+        params = (json.dumps(boots),)
+        if rid is not None:
+            sql = "SELECT * FROM (" + sql + ") WHERE id=?"
+            params += (rid,)
+        rows = self.store._all(sql, params)
         misses = getattr(nodes, 'historical_misses', {})
-        for rid in misses.keys() - {r['id'] for r in rows if r['state'] == 'unknown'}:
-            del misses[rid]
+        keys = misses.keys() if rid is None else misses.keys() & {rid}
+        for stale in keys - {r['id'] for r in rows if r['state'] == 'unknown'}:
+            del misses[stale]
+        # Evict historical misses only from a complete inventory, never
+        # from a partial list belonging to another node.
+        groups = {}
+        for row in rows:
+            groups.setdefault(row["node_id"], (nodes, []))[1].append(row)
+        return groups
+
+    async def observe_receipts(self, group):
+        nodes, rows = group
+        misses = getattr(nodes, 'historical_misses', {})
         for row in rows:
             if (row['method'] == 'DELETE' and row['turn_id'] is None and row['boot_id']
                     and row['path'].startswith('/v1/sessions/') and row['path'].count('/') == 3
@@ -616,14 +669,15 @@ class Operations:
                 misses.pop(rid, None)
             try:
                 # Новое boot допускается только при чтении журнала, не исполнении старой команды.
-                response = await nodes.request(row["node_id"], "GET", "/v1/commands/" + row["id"])
+                async with asyncio.timeout(70):
+                    response = await nodes.request(row["node_id"], "GET", "/v1/commands/" + row["id"])
                 if (scope is not None and response.status_code == 404 and misses.get(rid) is ticket
                         and response.extensions.get('atlas_journal_miss') == scope[0]):
                     misses[rid] = scope
                 if response.status_code != 200:
                     continue
                 self.consume_receipt(row, response.json())
-            except (GateError, ValueError, KeyError, TypeError):
+            except (GateError, ValueError, KeyError, TypeError, RecursionError, TimeoutError):
                 continue
             finally:
                 if misses.get(rid) is ticket:

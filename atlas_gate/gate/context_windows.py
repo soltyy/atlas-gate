@@ -2,9 +2,12 @@
 from __future__ import annotations
 import asyncio
 import time
+
 from urllib.parse import quote
 
-REFRESH_SECONDS = 30
+import logging
+
+log = logging.getLogger('atlas_gate')
 FRESH_SECONDS = 300
 
 
@@ -31,6 +34,10 @@ def positive(value):
 class ContextWindows:
     def __init__(self, state):
         self.state = state
+        self.requested = asyncio.Event()
+        self.pending = set()
+        self.refresh_after = {}
+        self.valid_until = float("inf")
         state.store._exec("""CREATE TABLE IF NOT EXISTS router_context_windows (
             node_id TEXT NOT NULL, model TEXT NOT NULL, boot_id TEXT NOT NULL,
             effective INTEGER, full INTEGER, source TEXT NOT NULL,
@@ -102,8 +109,10 @@ class ContextWindows:
                          (binding['created'],turn_created),order, resolved=resolved,
                          may_reuse=may_reuse, enrich=context if enrich else None)
 
-    def catalog(self):
+    def catalog(self, only=None):
         for node_id, info in self.state.nodes.snapshots.items():
+            if only is not None and node_id != only:
+                continue
             for model in info.get('models',[]):
                 data = model.get('contextWindow')
                 if 'contextWindow' in model and data is None:
@@ -143,6 +152,8 @@ class ContextWindows:
             elif row['effective'] is None:
                 status = 'unknown'
             else:
+                self.valid_until = min(self.valid_until, info['observed'] + FRESH_SECONDS,
+                                       time.monotonic() + FRESH_SECONDS - (time.time() - row['observed']))
                 values.append(row['effective']);fulls.append(row['full']);sources.append(row['source']);continue
             return {'context_window':None,'context_full_window':None,'context_status':status,'limits_source':'unknown','context_source':'unknown'}
         return {'context_window':min(values) if values else None,
@@ -150,18 +161,27 @@ class ContextWindows:
                 'context_status':'current' if values else status,'limits_source':'router-sdk' if values else 'unknown',
                 'context_source':'router-catalog' if sources and all(s=='router-catalog' for s in sources) else 'session-sdk' if values else 'unknown'}
 
-    async def poll(self):
-        await asyncio.wait_for(self.state.nodes.refresh(),20)
-        self.catalog()
-        rows = self.state.store._all("SELECT * FROM router_bindings WHERE status='ready' ORDER BY created DESC")
-        selected = {}
+    def _groups(self):
+        groups = {node.node_id: {} for node in self.state.nodes.config.values() if node.enabled}
+        rows = self.state.store._all("""SELECT node_id, model, created, boot_id, local_id, id
+            FROM router_bindings WHERE status='ready' ORDER BY created DESC""")
         for row in rows:
-            selected.setdefault((row['node_id'],row['model']),row)
+            if row["node_id"] in groups:
+                groups[row["node_id"]].setdefault(row["model"], row)
+        # Re-project even if the last node was removed.
+        return {key: (key, rows) for key, rows in groups.items()} or {None: (None, {})}
+
+    async def _poll_node(self, group):
+        node_id, selected = group
         async def sample(binding):
             order = time.time_ns()
             try:
                 info = self.state.nodes.snapshots.get(binding['node_id'])
                 if not info or info['bootId'] != binding['boot_id']:
+                    return
+                current = self.state.store._one(WINDOW, (node_id, binding["model"]))
+                if (current and current["boot_id"] == info["bootId"] and current["source"] == "router-catalog"
+                        and current["effective"] and time.time() - current["observed"] < FRESH_SECONDS):
                     return
                 r = await asyncio.wait_for(self.state.nodes.request(binding['node_id'],'GET','/v1/sessions/'+quote(binding['local_id'],safe='')+'/context',expected_boot=binding['boot_id']),20)
                 if r.status_code == 200:
@@ -169,16 +189,75 @@ class ContextWindows:
             except Exception:
                 # A missing session is not permission to start/resume an SDK process.
                 return
-        await asyncio.gather(*(sample(b) for b in selected.values()))
+
+        if node_id is not None:
+            try:
+                info = await asyncio.wait_for(self.state.nodes.probe(node_id), 20)
+            except TimeoutError:
+                info = None
+            if info is not None and self.state.nodes.snapshots.get(node_id) is info:
+                self.catalog(only=node_id)
+                await asyncio.gather(*(sample(b) for b in selected.values()))
         await self.state.publish_contexts()
 
+    async def poll(self):
+        await asyncio.gather(*(self._poll_node(group) for group in self._groups().values()))
+
+    async def before_profile(self):
+        # A stale ETag must not return 304 for a previously current projection.
+        # Expire the local evidence first. The remote refresh stays asynchronous.
+        if time.monotonic() >= self.valid_until:
+            self.state.project_contexts()
+        self.demand()
+
+    def invalidate(self, node_id):
+        # A file read or a probe can discover a new boot. Discard old evidence
+        # before the next profile read without issuing a second probe here.
+        self.valid_until = 0
+        self.refresh_after.pop(node_id, None)
+
+    def demand(self, node_id=None):
+        """Coalesce profile reads. No sustained timer or repeated scan of idle sessions."""
+        now = time.monotonic()
+        for key, node in self.state.nodes.config.items():
+            if node.enabled and (node_id is None or node_id == key):
+                if node_id is not None or self.refresh_after.get(key, 0) <= now:
+                    self.pending.add(key)
+        if self.pending:
+            self.requested.set()
+
     async def run(self):
-        import logging
         await self.state.ready.wait()
-        while True:
+        self.demand()
+        running = set()
+
+        async def sample(key, group):
             try:
-                await self.poll()
+                await self._poll_node(group)
+                # Revalidate on demand before the evidence expires, never on a keystroke.
+                self.refresh_after[key] = time.monotonic() + (FRESH_SECONDS * .75
+                    if key in self.state.nodes.snapshots else 5)
             except Exception:
-                logging.getLogger('atlas_gate').exception('context synchronization failed')
-                await self.state.publish_contexts()
-            await asyncio.sleep(REFRESH_SECONDS)
+                self.refresh_after[key] = time.monotonic() + 5
+                log.exception("Context refresh failed node=%s", key)
+            finally:
+                running.discard(key)
+                if self.pending - running:
+                    self.requested.set()
+
+        async with asyncio.TaskGroup() as tasks:
+            while True:
+                await self.requested.wait()
+                self.requested.clear()
+                wanted = self.pending - running
+                if not wanted:
+                    continue
+                self.pending -= wanted
+                try:
+                    groups = self._groups()
+                except Exception:
+                    log.exception("Context inventory failed")
+                    continue
+                for key in wanted & groups.keys():
+                    running.add(key)
+                    tasks.create_task(sample(key, groups[key]))

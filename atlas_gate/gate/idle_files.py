@@ -199,6 +199,9 @@ def revoke_device(store, device_id):
                 accepted = json.loads(binding.get('response') or '{}').get('sdkTools') or {}
                 if binding['scoped'] or (binding['sdk_id'] and accepted.get('files') is True):
                     db.execute(_REVOKE, (_tombstone(binding), binding['id']))
+                elif binding['status'] == 'ready':
+                    # Queue every independent owner before the first network await.
+                    db.execute("UPDATE router_bindings SET status='closing' WHERE id=?", (binding['id'],))
             db.execute('COMMIT')
         except BaseException:
             db.execute('ROLLBACK')
@@ -206,12 +209,16 @@ def revoke_device(store, device_id):
     return bindings
 
 
-async def reconcile_revocations(state):
-    pending = state.store._all("""SELECT * FROM router_bindings
+def withdrawals(store, sid=None):
+    return store._all("""SELECT * FROM router_bindings
         WHERE json_extract(idle_file_revoke,'$.required')=1 AND json_extract(idle_file_revoke,'$.settled') IS NULL
           AND NOT EXISTS (SELECT 1 FROM router_operations o WHERE o.session_id=router_bindings.id
-                          AND o.path LIKE '%/compact' AND o.finished=0)""")
-    for binding in pending:
+                          AND o.path LIKE '%/compact' AND o.finished=0)""" +
+        (" AND id=?" if sid is not None else ""), (sid,) if sid is not None else ())
+
+
+async def reconcile_revocations(state, sid=None):
+    for binding in withdrawals(state.store, sid):
         try:
             async with state.operations.delivery_lock('idle-file:' + binding['id']):
                 if await revoke_remote(state.store, state.nodes, binding):

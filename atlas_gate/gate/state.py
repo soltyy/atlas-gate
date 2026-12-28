@@ -367,8 +367,14 @@ class GateState:
 
     async def publish_contexts(self):
         """Метаданные меняются без пересоздания агентов, сессий и org config."""
+        self.project_contexts()
+
+    def project_contexts(self):
+        # No await or network I/O. Use the complete, last published org
+        # snapshot even if a separate reload is probing a slow provider.
         import copy
-        async with self._reload_lock:
+        try:
+            self.context_windows.valid_until = float("inf")
             self.publish_models_if_changed()
             bodies = copy.deepcopy(self.bodies)
             for org in self.orgs.values():
@@ -387,6 +393,9 @@ class GateState:
                 row = publish(self.store,self.key,org.id,body,dump(org))
                 self.snapshot(org,int(row['profile_version']))
             self.bodies = bodies
+        except Exception:
+            self.context_windows.valid_until = 0
+            raise
 
     # --- история конфигураций организаций (редактор админки, #6) ---------------------------------
 
@@ -431,5 +440,9 @@ class GateState:
     # --- здоровье агентного бэкенда -------------------------------------------------------------
 
     async def agent_backend_ok(self) -> bool:
-        await self.nodes.refresh()
-        return any(info.get("ready") for info in self.nodes.snapshots.values())
+        async with self.nodes.observations() as observations:
+            for result in observations:
+                node_id, info = await result
+                if info and info.get("ready") is True and self.nodes.snapshots.get(node_id) is info:
+                    return True
+        return False
