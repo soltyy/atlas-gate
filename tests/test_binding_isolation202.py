@@ -8,10 +8,12 @@ import httpx
 import pytest
 
 from atlas_gate.gate import api
+from atlas_gate.gate.errors import GateError
+from atlas_gate.gate.nodes import Node, Nodes
 from atlas_gate.gate.operations import Operations
 from atlas_gate.gate.routing import Routing
 from atlas_gate.gate.store import Store
-from atlas_gate.gate.nodes import Node, Nodes
+
 from .test_network_gate import create, network  # noqa: F401
 from .test_probe_isolation144 import info
 
@@ -253,3 +255,56 @@ async def test_confirm_absence_on_actual_guarded_router(network, monkeypatch):
     assert state.store._one("SELECT status FROM router_bindings WHERE id=?", (sid,))["status"] == "closed"
     preserved = await request(row["node_id"], "GET", "/v1/sessions/" + row["local_id"] + "/reconcile")
     assert preserved.json()["closed"] is False
+
+
+@pytest.mark.parametrize("bad,code", [([], 200), (None, 200), ({"id": "other"}, True), ({"id": "other"}, 302)])
+async def test_malformed_creation_receipt_only_defers_its_own_chat(pair, bad, code):
+    pair.store._exec("UPDATE router_bindings SET status='unknown',local_id=NULL,request_key=id")
+    if type(code) is int and code == 200:
+        pair.store._exec(
+            """UPDATE router_bindings SET reasoning_snapshot='{"selected":"medium"}' WHERE id='codex'"""
+        )
+    calls = []
+
+    async def receipt(request):
+        node = request.url.host
+        calls.append((node, request.method, request.url.path))
+        if request.url.path == "/v1/node/identity":
+            return httpx.Response(200, json=dict(nodeId=node, bootId="boot-" + node, protocolVersion=1))
+        assert request.url.path == "/v1/commands/create:" + node
+        return httpx.Response(
+            200,
+            json=dict(
+                requestId="create:" + node,
+                state="complete",
+                status=code if node == "codex" else 200,
+                response=bad if node == "codex" else {"id": "live"},
+            ),
+        )
+
+    for node in pair.nodes.config:
+        await pair.nodes.clients[node].aclose()
+        pair.nodes.clients[node] = httpx.AsyncClient(
+            base_url="http://" + node, transport=httpx.MockTransport(receipt)
+        )
+    await pair.routing.reconcile()
+    assert status(pair)["status"] == "unknown"
+    assert status(pair, "claude")["status"] == "ready"
+    assert all(method == "GET" for _, method, _ in calls)
+    assert len(calls) == 4
+
+
+async def test_malformed_direct_create_ack_preserves_uncertainty(pair):
+    pair.store._exec("UPDATE router_bindings SET status='creating',local_id=NULL WHERE id='codex'")
+
+    async def fault(request, doc):
+        return httpx.Response(200, json=[])
+
+    pair.fault = fault
+    with pytest.raises(GateError) as failed:
+        await pair.routing.dispatch_creation(
+            "codex", "codex", "boot-codex", "key", b"{}", {"selected": "medium"}, None
+        )
+    assert failed.value.code == "command_outcome_unknown"
+    assert status(pair)["status"] == "unknown"
+    assert pair.calls == [("codex", "POST", "/v1/sessions")]

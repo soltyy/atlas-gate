@@ -517,6 +517,8 @@ class Routing:
             return response.status_code, response.content
         try:
             created = response.json()
+            if not isinstance(created, dict):
+                raise ValueError('invalid session acknowledgement')
             confirm(reasoning_snapshot, created)
             sent = json.loads(body)
             requested = SdkTools.model_validate(sent.get('sdkTools') or {})
@@ -529,7 +531,7 @@ class Routing:
             await confirm_creation(self.nodes, created, {'node_id': node_id, 'boot_id': boot_id,
                 'local_id': local_id, 'interactive_delegation': sent.get('interactiveDelegation') is True,
                 'child_reports': sent.get('childReports') is True})
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             self.store._exec("UPDATE router_bindings SET status='unknown' WHERE id=? AND status IN ('creating','unknown')", (sid,))
             raise GateError(502, "command_outcome_unknown", "Router вернул неверный ответ создания")
         created["id"] = sid
@@ -556,15 +558,20 @@ class Routing:
                 if response.status_code != 200:
                     continue
                 command = response.json()
-                if command["state"] != "complete":
+                # Legacy journals can omit the key but never contradict it.
+                rid = "create:" + binding["request_key"]
+                if (not isinstance(command, dict) or command.get("state") != "complete"
+                        or command.get("requestId", rid) != rid or type(command.get("status")) is not int):
                     continue
-                if command["status"] >= 400:
+                if 400 <= command["status"] <= 599:
                     if command.get("response") is None:
                         continue  # исход/тело не восстанавливаются догадкой
                     self.reject_creation(binding["id"], command["status"],
                                          json.dumps(command["response"], ensure_ascii=False).encode())
                     continue
-                created = command["response"]
+                created = command.get("response")
+                if not 200 <= command["status"] < 300 or not isinstance(created, dict):
+                    continue
                 confirm(json.loads(binding.get('reasoning_snapshot') or '{}'), created)
                 self.recovery_ack(binding, created)
                 requested = SdkTools.model_validate(json.loads(binding['sdk_tools'] or '{}'))
@@ -579,7 +586,7 @@ class Routing:
                     from .question_answers import negotiate as negotiate_questions
                     created['questionAnswers'] = await negotiate_questions(self.nodes, dict(binding, local_id=local))
                 self.accept_creation(binding['id'], local, created)
-            except (GateError, ValueError, KeyError, TypeError):
+            except (GateError, ValueError, KeyError, TypeError, RecursionError):
                 continue
 
     async def recover_boot(self, binding, *, file_read=None):
