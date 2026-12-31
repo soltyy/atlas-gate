@@ -1125,7 +1125,11 @@ async def _public_operation(state, binding, op, response, *, lookup=False):
 
 
 async def _check_image_owner(state, binding, device, request):
-    """Recheck local authority after capability or command I/O, before sending pixels."""
+    await _check_result_owner(state, binding, device, request, require_model=True)
+
+
+async def _check_result_owner(state, binding, device, request, *, require_model):
+    """Recheck local authority after waiting for capabilities, delivery lock or socket."""
     current_device = await require_device(request)
     if (device.org, device.device_id, device.user_id) != (
             current_device.org, current_device.device_id, current_device.user_id):
@@ -1137,11 +1141,11 @@ async def _check_image_owner(state, binding, device, request):
             or binding.get('sdk_id') is not None and current.get('sdk_id') != binding['sdk_id']
             or current['status'] != 'ready'):
         raise GateError(409, 'router_identity_mismatch', 'Привязка результата изменилась')
-    _policy(state, current_device, current, request)
+    _policy(state, current_device, current, request, require_model=require_model)
 
 
 async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_result_turn=None, file_upload=False,
-                             image_owner=None):
+                             image_owner=None, bound_result=None):
     """Сверка ACK и повтор только с доказательством прежнего boot + durable dedup (#50/#60)."""
     import httpx
 
@@ -1243,6 +1247,8 @@ async def _deliver_operation(state, binding, op, fresh, raw, params, *, tool_res
             record_file_refusal = file_upload and (fresh or file_preflight)
             if image_owner is not None:
                 await _check_image_owner(state, binding, *image_owner)
+            if fresh and bound_result is not None:
+                extra['bound_result'] = bound_result
             dispatched = True
             response = await state.nodes.request(
                 binding["node_id"], op['method'], op["path"], content=raw, params=params,
@@ -1330,7 +1336,19 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
                 raise GateError(409, 'router_identity_mismatch', 'Новый запуск исходного Router не подтверждён')
         if owner is not None:
             read_options['file_read'] = owner
-    if not media_read or binding['status'] == 'closed':
+    bound_result = None
+    if (method == 'POST' and suffix == '/tool_result' and tool_result is not None
+            and not has_images and not request.query_params and hasattr(state.nodes, 'bind_result')):
+        # A bound callback cannot move to another process. Its authenticated
+        # POST verifies the exact boot before admission on the Router itself.
+        nodes = state.nodes
+
+        async def authorize():
+            await _check_result_owner(state, binding, device, request, require_model=False)
+            if state.nodes is not nodes:
+                raise GateError(409, 'router_identity_mismatch', 'Канал результата изменился')
+        bound_result = nodes.bind_result(binding, tool_result.callId, authorize)
+    if bound_result is None and (not media_read or binding['status'] == 'closed'):
         binding = await state.routing.recover_boot(binding, **read_options)
     if has_images:
         validate_tool_result(tool_result, await _bound_attachments(state, binding))
@@ -1346,8 +1364,14 @@ async def _delegate(request, device, sid, method, suffix, *, tool_result=None, p
     op = None
     if method != "GET":
         op, fresh = state.operations.begin(device, binding, method, _path(binding, suffix), json.loads(raw) if raw else {}, request_id, nodes=state.nodes)
+        if bound_result is not None and not fresh:
+            # A matching prior key always takes the ordinary reconciliation
+            # path, including any superseding boot and the durable receipt.
+            binding = await state.routing.recover_boot(binding)
+            bound_result = None
         response = await _deliver_operation(state, binding, op, fresh, raw, request.query_params,
                                             image_owner=(device, request) if has_images else None,
+                                            bound_result=bound_result,
                                             file_upload=method == 'POST' and suffix == '/files' and bool(request_id))
         return await _public_operation(state, binding, op, response)
     context_order = time.time_ns()
