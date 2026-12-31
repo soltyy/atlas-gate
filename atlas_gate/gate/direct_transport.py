@@ -37,7 +37,8 @@ class DirectTransport(httpx.AsyncHTTPTransport):
         original = request.extensions
         timeout = original.get("timeout", {})
         budget = timeout.get("connect")
-        if not budget or budget <= 0:
+        retry_enabled = bool(budget and budget > 0)
+        if not retry_enabled and "atlas.before_send" not in original:
             return await super().handle_async_request(request)
 
         observer = original.get("trace")
@@ -56,6 +57,9 @@ class DirectTransport(httpx.AsyncHTTPTransport):
                 peer_lost = _peer_lost(info.get("exception"))
             if observer is not None:
                 await observer(event, info)
+            # Admission can change while waiting for a socket or replacing it.
+            if event.endswith(".send_request_headers.started") and (check := original.get("atlas.before_send")):
+                await check()
 
         # HAProxy's upstream TCP connect (up to 4 s) is inside our TLS
         # handshake. Keep the full first allowance. The replacement gets
@@ -68,7 +72,7 @@ class DirectTransport(httpx.AsyncHTTPTransport):
                 try:
                     return await super().handle_async_request(request)
                 except (httpx.ConnectTimeout, httpx.ConnectError) as error:
-                    retry = bool(attempt == 1 and stage and not dispatched
+                    retry = bool(retry_enabled and attempt == 1 and stage and not dispatched
                                  and (isinstance(error, httpx.ConnectTimeout) or peer_lost))
                     if retry:
                         if isinstance(error, httpx.ConnectError):

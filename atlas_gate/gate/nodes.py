@@ -11,6 +11,7 @@ import re
 import time
 import ssl
 from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, quote, unquote
@@ -57,6 +58,30 @@ class FileReadOwner:
     origin: FileReadOrigin
 
 
+@dataclass(frozen=True)
+class BoundResult:
+    """One initial callback only. Never persisted, never reused for recovery."""
+    registration: Node
+    client: httpx.AsyncClient
+    boot: str
+    local_id: str
+    call_id: str
+    authorize: Callable[[], Awaitable[None]]
+
+    def confirms(self, response, request_id):
+        proof = tuple(response.headers.get(k) for k in ("X-Atlas-Bound-Result", "X-Atlas-Node", "X-Atlas-Boot"))
+        if proof != (request_id, self.registration.node_id, self.boot):
+            return False
+        if response.status_code >= 400:
+            return True
+        try:
+            ack = response.json()
+        except ValueError:
+            return False
+        return (response.status_code == 200 and isinstance(ack, dict) and ack.get("ok") is True
+                and ack.get("status") == "accepted" and ack.get("callId") == self.call_id)
+
+
 def _http_cause(failed: httpx.HTTPError) -> str:
     name = type(failed).__name__
     return name if getattr(httpx, name, None) is type(failed) else "HTTPError"
@@ -91,6 +116,8 @@ class Node(BaseModel):
     url: str = ""
     file_url: str = ""
     direct_lanes: bool = False
+    # Operator-confirmed lower bound for the TLS terminator and every TCP hop.
+    control_ingress_idle_seconds: int | None = Field(default=None, strict=True, ge=3)
     token_env: str = ""
     transport: Literal["direct", "connector"] = "direct"
     orgs: list[str]
@@ -105,6 +132,8 @@ class Node(BaseModel):
 
     @model_validator(mode="after")
     def endpoint(self):
+        if self.control_ingress_idle_seconds is not None and not self.direct_lanes:
+            raise ValueError("control_ingress_idle_seconds требует direct_lanes")
         if self.direct_lanes and (self.transport != "direct" or not self.cert_file or not self.key_file):
             raise ValueError("direct_lanes требует прямой HTTPS с клиентским сертификатом")
         if self.transport == "connector":
@@ -165,7 +194,6 @@ class Nodes:
             context = ssl.create_default_context(cafile=n.ca_file)
             if n.cert_file:
                 context.load_cert_chain(n.cert_file, n.key_file)
-            # Retire idle sockets before Router's 5 s keep-alive, allowing time for tunnel latency.
             file_url = n.file_url or (n.url if n.direct_lanes else "")
             for url, pool, lane in ((n.url, self.clients, "control"), (file_url, self.file_clients, "file"),
                                     (n.url if n.direct_lanes else "", self.event_clients, "events")):
@@ -175,6 +203,7 @@ class Nodes:
         self._file_probes: set[asyncio.Task] = set()
         self._probes: dict[str, asyncio.Task] = {}
         self.snapshots: dict[str, dict] = {}
+        self._result_origins: dict[str, tuple[Node, httpx.AsyncClient, dict]] = {}
         # Background-only observations, never receipts or authority to dispatch.
         self.historical_misses: dict[str, object] = {}
         self.probe_errors: dict[str, str] = {}
@@ -200,7 +229,12 @@ class Nodes:
                     and pool.get(node.node_id) is client and not client.is_closed
                     and (not expected or not observed or observed == expected))
 
-        options = dict(verify=context, limits=httpx.Limits(keepalive_expiry=3.0))
+        # Gate's peer is the mTLS ingress, whose upstream pool is independent.
+        # Leave 2 s for transit/close, cap reuse across route changes. Without
+        # a declared budget, assume a direct Uvicorn peer (5 s), as before.
+        idle = node.control_ingress_idle_seconds if lane == "control" else None
+        expiry = min(12, (idle or 5) - 2)
+        options = dict(verify=context, limits=httpx.Limits(keepalive_expiry=expiry))
         if node.direct_lanes:
             options = dict(transport=DirectTransport(node_id=node.node_id, lane=lane, trust_env=False,
                                                      eligible=eligible, **options))
@@ -279,7 +313,7 @@ class Nodes:
             self.snapshots.pop(node_id, None)
             self._probe_failures.pop(node_id, None)
             return None
-        client = self.clients[node_id]
+        registration, client = self.config[node_id], self.clients[node_id]
         origin = self._file_origins.get(node_id)
         previous_boot = origin.boot if origin is not None else None
         if self.config[node_id].transport == "connector" and time.monotonic() - getattr(client.channel, "last_poll", {}).get(node_id, 0) > 60:
@@ -328,12 +362,15 @@ class Nodes:
                 raise ValueError("invalid catalog")
             if not {"durable_commands", "durable_events"}.issubset(info.get("capabilities", [])):
                 raise ValueError("Gate требует дисковый журнал Router")
-            if self.config.get(node_id) is None or not self.config[node_id].enabled or self.revoked(node_id):
+            if self.config.get(node_id) is not registration or self.clients.get(node_id) is not client:
+                return None
+            if not registration.enabled or self.revoked(node_id):
                 self.snapshots.pop(node_id, None)
                 self._probe_failures.pop(node_id, None)
                 return None
             was = self.snapshots.get(node_id, {})
             self.snapshots[node_id] = dict(info, observed=time.monotonic())
+            self._result_origins[node_id] = registration, client, self.snapshots[node_id]
             if (getattr(self, "on_ready", None) and
                     (was.get("bootId") != boot or (info.get("ready") and not was.get("ready")))):
                 self.on_ready(node_id, boot)
@@ -484,8 +521,31 @@ class Nodes:
             self._check_file_origin(node_id, origin)
         return FileReadOwner(node_id, local_id, origin.boot, origin)
 
+    def can_bind_result(self, node_id, boot):
+        """Use an authenticated POST as the boot check, never as fresh catalog/load evidence."""
+        origin = self._result_origins.get(node_id)
+        if not origin or not boot:
+            return False
+        node, client, info = origin
+        caps = info.get("capabilities")
+        return (self.config.get(node_id) is node and node.enabled and node.transport == "direct"
+                and node.direct_lanes and self.clients.get(node_id) is client and not client.is_closed
+                and self.snapshots.get(node_id) is info and info.get("nodeId") == node_id
+                and info.get("bootId") == boot and (not node.backend or info.get("backend") == node.backend)
+                and isinstance(caps, list) and all(c in caps for c in
+                    ("durable_commands", "durable_events", "bound_tool_result_v1"))
+                and not self.revoked(node_id))
+
+    def bind_result(self, binding, call_id, authorize):
+        node_id, boot = binding["node_id"], binding["boot_id"]
+        if self.can_bind_result(node_id, boot):
+            return BoundResult(self.config[node_id], self.clients[node_id], boot, binding["local_id"],
+                               call_id, authorize)
+        return None
+
     async def request(self, node_id: str, method: str, path: str, *, content=b"", params=None,
-                      expected_boot=None, request_id=None, tool_result_turn=None, idle_file_digest=None, file_read=None):
+                      expected_boot=None, request_id=None, tool_result_turn=None, idle_file_digest=None, file_read=None,
+                      bound_result: BoundResult | None = None):
         node = self.config.get(node_id)
         if node is None or not node.enabled or self.revoked(node_id):
             raise GateFreshNodeError('Router не подключён', node_id=node_id, method=method,
@@ -500,7 +560,15 @@ class Nodes:
         journal = (direct_http and method == "GET" and len(journal_path) == 4
                    and journal_path[:3] == ["", "v1", "commands"] and bool(journal_path[3]))
         info = self.snapshots.get(node_id)
-        if file_read is not None:
+        if bound_result is not None:
+            if (method != "POST" or path != "/v1/sessions/" + quote(bound_result.local_id, safe="") + "/tool_result"
+                    or bound_result.registration is not node or bound_result.client is not client
+                    or bound_result.boot != expected_boot
+                    or not re.fullmatch(r"[a-f0-9]{64}", request_id or "") or params or tool_result_turn is not None
+                    or file_read is not None or not self.can_bind_result(node_id, expected_boot)):
+                raise GateFreshNodeError("Привязка результата не подтверждена", node_id=node_id, method=method,
+                                         path=path, reason="identity_unconfirmed")
+        elif file_read is not None:
             self._check_file_origin(node_id, file_read.origin)
             prefix = "/v1/sessions/" + quote(file_read.local_id, safe="") + "/"
             if (not direct_http or method != "GET" or path not in (prefix + "files", prefix + "reconcile")
@@ -583,6 +651,14 @@ class Nodes:
         trace = CreateWireTrace() if direct_http and (method, path) == ("POST", "/v1/sessions") else None
         try:
             options = {"timeout": httpx.Timeout(connect=5, read=None, write=70, pool=5)} if path.endswith("/compact") and direct_http else {}
+            if bound_result is not None:
+                async def guard():
+                    await bound_result.authorize()
+                    if (self.config.get(node_id) is not node or self.clients.get(node_id) is not client
+                            or not self.can_bind_result(node_id, expected_boot)):
+                        raise GateError(409, "router_identity_mismatch", "Привязка изменилась до отправки")
+                headers["X-Atlas-Bound-Result"] = "1"
+                options["extensions"] = {"atlas.before_send": guard}
             if trace:
                 headers["X-Atlas-Trace-Id"] = trace.id
                 options["extensions"] = {"trace": trace.on_event}
@@ -657,6 +733,13 @@ class Nodes:
                     # Explicit reads (including pending) supersede an older negative
                     # observation, even if its background request is still in flight.
                     self.historical_misses.pop(rid, None)
+        if bound_result is not None and response.status_code < 500 and not bound_result.confirms(response, request_id):
+            # Even an HTTP refusal is not a local pre-dispatch failure.
+            # Invalidate this negotiation only. Reconcile the original key.
+            if self.snapshots.get(node_id) is info:
+                self._result_origins.pop(node_id, None)
+            raise GateError(503, "command_outcome_unknown", "Router не подтвердил адресата результата",
+                            command_id=request_id)
         if response.status_code == 429 and "capacity_exceeded" not in response.text:
             self.observe_event(node_id, {"type": "rate_limit", "observationId": request_id or str(time.time_ns())})
         if response.status_code == 409 and "command_outcome_unknown" in response.text:
